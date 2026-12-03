@@ -297,6 +297,13 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 		inputSource := withInputs(tokenCredits, makeInputSource(eligible))
 		tx, err = txauthor.NewUnsignedTransaction(outputs, feeSatPerKb,
 			inputSource, changeSource)
+		// The amount the error has is BCH, which means nothing to a
+		// send of tokens.
+		var tooLarge txauthor.TooLargeError
+		if errors.As(err, &tooLarge) && sendsTokens(outputs, nfts) {
+			tooLarge.Tokens = true
+			return tooLarge
+		}
 		if err != nil {
 			return err
 		}

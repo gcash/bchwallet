@@ -952,7 +952,11 @@ passed into `SignTransaction`
 
 - `FailedPrecondition`: Paying the outputs takes more of the account's coins
   than fit in one standard transaction (100,000 bytes), which nodes would
-  refuse.  The message says the most one transaction can send.
+  refuse.  For a send of BCH alone, the message says the most one transaction
+  can send.  For a send of tokens, it says to send fewer, as a BCH amount says
+  nothing of them; `SweepTokens` sends as many as fit.  The call's trailer has
+  `too-large` set to `true`, so that a client can tell this failure from
+  others with the same code.
 
 - `Aborted`: The wallet database is closed.
 

@@ -50,11 +50,20 @@ func (insufficientFundsError) Error() string {
 // transaction larger than nodes relay, which the network would refuse once it
 // was signed and sent.  Max is the most the outputs can pay in one
 // transaction: what the largest inputs that fit hold, less their fee.
+//
+// Tokens is set for a send of tokens, whose inputs are mostly those holding
+// the tokens, so that Max, a BCH amount, says nothing of how many tokens fit;
+// its message leaves Max out.
 type TooLargeError struct {
-	Max bchutil.Amount
+	Max    bchutil.Amount
+	Tokens bool
 }
 
 func (e TooLargeError) Error() string {
+	if e.Tokens {
+		return "these tokens need more coins than fit in one " +
+			"transaction; send fewer at once"
+	}
 	return fmt.Sprintf("this amount needs more coins than fit in one "+
 		"transaction; you can send up to %v at once", e.Max)
 }

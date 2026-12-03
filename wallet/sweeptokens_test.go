@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gcash/bchd/chaincfg/chainhash"
@@ -326,6 +327,9 @@ func TestSweepTokensTooMany(t *testing.T) {
 	if !errors.As(err, &tooLarge) {
 		t.Errorf("one token more than the sweep sent: got %v, want it "+
 			"too large", err)
+	} else if !tooLarge.Tokens || strings.Contains(err.Error(), "BCH") {
+		t.Errorf("a token send too large says %q, of tokens %v; want no "+
+			"BCH amount", err, tooLarge.Tokens)
 	}
 
 	sweep, err = w.SweepTokens(0, other, nil, true, sweepTo, 1,
@@ -374,9 +378,25 @@ func TestSweepTokensTooMany(t *testing.T) {
 	}
 	_, err = w.CreateUnsignedTx(0, outputs, named, 1,
 		txrules.DefaultRelayFeePerKb)
-	if !errors.As(err, &tooLarge) {
+	if !errors.As(err, &tooLarge) || !tooLarge.Tokens {
 		t.Errorf("one NFT more than the sweep sent: got %v, want it too "+
-			"large", err)
+			"large, of tokens", err)
+	}
+
+	// A send of BCH alone too large still says the most it can send.
+	tooMuch := wire.NewTxOut(0, sweepTo, wire.TokenData{})
+	for i := 0; i < 800; i++ {
+		// Values apart, as addCredit records the same transaction once.
+		addCredit(t, w, wire.NewTxOut(int64(10000+i), script, wire.TokenData{}))
+	}
+	tooMuch.Value = 800*10000 + 9000000
+	_, err = w.CreateUnsignedTx(0, []*wire.TxOut{tooMuch}, nil, 1,
+		txrules.DefaultRelayFeePerKb)
+	if !errors.As(err, &tooLarge) || tooLarge.Tokens ||
+		!strings.Contains(err.Error(), "BCH") {
+
+		t.Errorf("a BCH send too large: got %v, of tokens %v; want the "+
+			"most it can send in BCH", err, tooLarge.Tokens)
 	}
 }
 

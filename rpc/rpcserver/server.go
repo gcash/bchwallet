@@ -34,6 +34,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
@@ -952,6 +953,7 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 	authoredTx, err := s.wallet.Load().CreateUnsignedTx(req.Account, outputs, nfts,
 		req.RequiredConfirmations, rate)
 	if err != nil {
+		errorTrailer(ctx, err)
 		return nil, translateError(err)
 	}
 	created, err := describeAuthored(authoredTx, s.wallet.Load().ChainParams())
@@ -965,6 +967,19 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 		Fee:                   created.fee,
 		Outputs:               created.outputs,
 	}, nil
+}
+
+// errorTrailer tells the client of a call that failed with err, in the call's
+// trailer, why a send failed where a client acts on it, so that it needn't read
+// the message or take one FailedPrecondition for another: too-large set to
+// true if the transaction would be larger than nodes relay.
+func errorTrailer(ctx context.Context, err error) {
+	var tooLarge txauthor.TooLargeError
+	if !errors.As(err, &tooLarge) {
+		return
+	}
+	// Called directly, not through a server, the call has no trailer.
+	_ = grpc.SetTrailer(ctx, metadata.Pairs("too-large", "true"))
 }
 
 // authored is a transaction the wallet created, as a response gives it.
@@ -1073,6 +1088,7 @@ func (s *walletServer) SweepTokens(ctx context.Context, req *pb.SweepTokensReque
 	sweep, err := s.wallet.Load().SweepTokens(req.Account, *category, nfts,
 		req.AllNfts, script, 0, rate)
 	if err != nil {
+		errorTrailer(ctx, err)
 		return nil, translateError(err)
 	}
 	created, err := describeAuthored(sweep.Tx, params)

@@ -7,6 +7,7 @@ package rpcserver
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -21,7 +22,10 @@ import (
 	"github.com/gcash/bchwallet/wallet"
 	"github.com/gcash/bchwallet/walletdb"
 	"github.com/gcash/bchwallet/wtxmgr"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -476,6 +480,70 @@ func TestSweepTokens(t *testing.T) {
 			t.Errorf("%s: got %v, want InvalidArgument", test.name, err)
 		}
 	}
+}
+
+// grpcClient serves s over gRPC on a local port and returns a client of it, so
+// that a test sees a call's trailer as a client does.
+func grpcClient(t *testing.T, s *walletServer) pb.WalletServiceClient {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pb.RegisterWalletServiceServer(server, s)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///"+listener.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return pb.NewWalletServiceClient(conn)
+}
+
+// TestTooLargeTrailer checks that a send whose coins don't fit in one standard
+// transaction fails with FailedPrecondition and too-large in its trailer, and
+// that a send that fits has no such trailer.
+func TestTooLargeTrailer(t *testing.T) {
+	// 750 of the coins pay 7,500,000 satoshis, and about 675 inputs fit.
+	var outs []*wire.TxOut
+	for i := 0; i < 800; i++ {
+		outs = append(outs, wire.NewTxOut(10000, nil, wire.TokenData{}))
+	}
+	s, _ := createdWallet(t, outs)
+	client := grpcClient(t, s)
+	to := strangerAddress(t, false)
+
+	send := func(amount int64) (metadata.MD, error) {
+		var md metadata.MD
+		_, err := client.CreateTransaction(context.Background(),
+			&pb.CreateTransactionRequest{
+				Outputs: []*pb.CreateTransactionRequest_Output{{
+					Address: to, Amount: amount}},
+			}, grpc.Trailer(&md))
+		return md, err
+	}
+	md, err := send(7500000)
+	if status.Code(err) != codes.FailedPrecondition ||
+		first(md, "too-large") != "true" {
+
+		t.Errorf("a send too large: got %v, trailer %v; want "+
+			"FailedPrecondition and too-large", err, md)
+	}
+	md, err = send(100000)
+	if err != nil || first(md, "too-large") != "" {
+		t.Errorf("a send that fits: got %v, trailer %v", err, md)
+	}
+}
+
+// first returns the first value of key in md, or "".
+func first(md metadata.MD, key string) string {
+	if v := md.Get(key); len(v) > 0 {
+		return v[0]
+	}
+	return ""
 }
 
 // TestSweepTokensUnmined checks that SweepTokens sends tokens that came in a
