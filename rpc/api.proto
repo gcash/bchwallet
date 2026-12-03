@@ -427,6 +427,20 @@ message CreateTransactionResponse {
 	bytes serialized_transaction = 1;
 	repeated int64 input_values = 2;
 	int64 fee = 3;
+	// The transaction's outputs, in its order, from the transaction itself,
+	// so that a client shows what it signs without parsing it.
+	repeated CreatedOutput outputs = 4;
+}
+// An output of a transaction the wallet created.
+message CreatedOutput {
+	// The address it pays, in its token-aware form if it holds tokens, or
+	// empty for a script that pays no address, such as OP_RETURN.
+	string address = 1;
+	int64 amount = 2; // Satoshis.
+	TokenData token = 3; // Unset if it holds none.
+	// Whether it returns to the wallet as change, the BCH change or token
+	// change, rather than paying an output that was asked for.
+	bool change = 4;
 }
 
 message SweepAccountRequest {
@@ -443,6 +457,7 @@ message SweepAccountResponse {
 	// and their value, which another sweep sends.  Both 0 when all fit.
 	uint32 left_count = 5;
 	int64 left_amount = 6;
+	repeated CreatedOutput outputs = 7; // As CreateTransactionResponse's.
 }
 
 message SignTransactionRequest {

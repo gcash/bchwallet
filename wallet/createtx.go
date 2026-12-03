@@ -274,6 +274,7 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 		// Outputs that carry tokens spend the account's outputs that
 		// hold them, first, and the tokens left over return as change.
 		var tokenCredits []wtxmgr.Credit
+		var tokenChange []*wire.TxOut
 		if sendsTokens(outputs, nfts) {
 			tokenEligible, err := w.findEligibleTokenOutputs(dbtx,
 				account, minconf, &tip)
@@ -284,7 +285,6 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 			if err != nil {
 				return err
 			}
-			var tokenChange []*wire.TxOut
 			tokenCredits, tokenChange, err = spendTokens(outputs, nfts,
 				tokenEligible, changeScript)
 			if err != nil {
@@ -311,6 +311,7 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 		if tx.ChangeIndex >= 0 {
 			tx.RandomizeChangePosition()
 		}
+		tx.Change = changeOutputs(tx, tokenChange)
 
 		return nil
 	})
@@ -325,6 +326,22 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 	}
 
 	return tx, nil
+}
+
+// changeOutputs returns whether each output of tx returns to the wallet: its
+// BCH change, at tx.ChangeIndex, and the token change, the outputs of
+// tokenChange, found by identity, as the BCH change may have swapped places
+// with any output.
+func changeOutputs(tx *txauthor.AuthoredTx, tokenChange []*wire.TxOut) []bool {
+	isTokenChange := make(map[*wire.TxOut]bool, len(tokenChange))
+	for _, out := range tokenChange {
+		isTokenChange[out] = true
+	}
+	change := make([]bool, len(tx.Tx.TxOut))
+	for i, out := range tx.Tx.TxOut {
+		change[i] = i == tx.ChangeIndex || isTokenChange[out]
+	}
+	return change
 }
 
 // ErrTokenSend is wrapped by the errors CreateUnsignedTx returns for outputs

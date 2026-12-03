@@ -968,8 +968,9 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 	var inputValues []int64
 	totalIn := int64(0)
 	for _, val := range authoredTx.PrevInputValues {
-		totalIn += int64(val.ToUnit(bchutil.AmountSatoshi))
-		inputValues = append(inputValues, int64(val.ToUnit(bchutil.AmountSatoshi)))
+		sats := int64(val.ToUnit(bchutil.AmountSatoshi))
+		totalIn += sats
+		inputValues = append(inputValues, sats)
 	}
 	totalOut := int64(0)
 	for _, out := range authoredTx.Tx.TxOut {
@@ -979,11 +980,47 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 		return nil, err
 	}
 
+	created, err := createdOutputs(authoredTx.Tx, authoredTx.Change,
+		s.wallet.Load().ChainParams())
+	if err != nil {
+		return nil, err
+	}
+
 	return &pb.CreateTransactionResponse{
 		SerializedTransaction: serializedTx.Bytes(),
 		InputValues:           inputValues,
 		Fee:                   totalIn - totalOut,
+		Outputs:               created,
 	}, nil
+}
+
+// createdOutputs describes the outputs of tx, which the wallet created, change
+// saying of each whether it returns to the wallet as change.
+func createdOutputs(tx *wire.MsgTx, change []bool, params *chaincfg.Params) (
+	[]*pb.CreatedOutput, error) {
+
+	if len(change) != len(tx.TxOut) {
+		return nil, status.Errorf(codes.Internal,
+			"change known for %d of %d outputs", len(change), len(tx.TxOut))
+	}
+	created := make([]*pb.CreatedOutput, len(tx.TxOut))
+	for i, out := range tx.TxOut {
+		var address string
+		_, addrs, _, err := txscript.ExtractPkScriptAddrs(out.PkScript, params)
+		if err == nil && len(addrs) == 1 {
+			address, err = encodeAddress(addrs[0], !out.TokenData.IsEmpty())
+			if err != nil {
+				return nil, err
+			}
+		}
+		created[i] = &pb.CreatedOutput{
+			Address: address,
+			Amount:  out.Value,
+			Token:   marshalTokenData(&out.TokenData),
+			Change:  change[i],
+		}
+	}
+	return created, nil
 }
 
 func (s *walletServer) SweepAccount(ctx context.Context, req *pb.SweepAccountRequest) (
@@ -1055,6 +1092,12 @@ func (s *walletServer) SweepAccount(ctx context.Context, req *pb.SweepAccountReq
 		return nil, err
 	}
 
+	created, err := createdOutputs(tx, []bool{false},
+		s.wallet.Load().ChainParams())
+	if err != nil {
+		return nil, err
+	}
+
 	return &pb.SweepAccountResponse{
 		SerializedTransaction: serializedTx.Bytes(),
 		InputValues:           inputValues,
@@ -1062,6 +1105,7 @@ func (s *walletServer) SweepAccount(ctx context.Context, req *pb.SweepAccountReq
 		Fee:                   int64(fee),
 		LeftCount:             leftCount,
 		LeftAmount:            int64(leftAmount),
+		Outputs:               created,
 	}, nil
 }
 

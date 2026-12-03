@@ -913,6 +913,26 @@ passed into `SignTransaction`
   
 - `int64 fee`: The fee that ended up being set when the transaction was created.
 
+- `repeated CreatedOutput outputs`: The transaction's outputs, in its order, as
+  the transaction itself has them, so that a client can show what it signs
+  without parsing the transaction.
+
+  **Nested message:** `CreatedOutput`
+
+  - `string address`: The address the output pays, in its token-aware form if
+    the output holds tokens, or empty for a script that pays no address, such
+    as an OP_RETURN.
+
+  - `int64 amount`: The output's value in satoshis.
+
+  - `TokenData token`: The tokens the output holds, as `TokenBalances`
+    describes them, or unset if it holds none.
+
+  - `bool change`: Whether the output returns to the wallet as change: the BCH
+    change, the fungible tokens left over, or an NFT whose output was spent for
+    the fungible tokens it held.  The outputs asked for are not change, even
+    one that pays the wallet's own address.
+
 **Expected errors:**
 
 - `InvalidArgument`: There are no outputs, or an output's address is not valid
@@ -983,6 +1003,9 @@ rather than added.
 
 - `int64 left_amount`: The value of the coins left out, which another sweep
   sends.  0 when all fit.
+
+- `repeated CreatedOutput outputs`: The transaction's one output, as
+  `CreateTransactionResponse` describes outputs.  It is not change.
 
 **Expected errors:**
 

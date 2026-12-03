@@ -92,6 +92,11 @@ type AuthoredTx struct {
 	PrevTokens      []wire.TokenData // may be nil if no input spends tokens
 	TotalInput      bchutil.Amount
 	ChangeIndex     int // negative if no change
+
+	// Change says of each output whether it returns to the wallet as
+	// change, the BCH change and any token change, rather than paying an
+	// output that was asked for.  It may be nil where no caller needs it.
+	Change []bool
 }
 
 // ChangeSource provides P2PKH change output scripts for transaction creation.
