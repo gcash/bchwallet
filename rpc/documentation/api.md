@@ -958,6 +958,13 @@ passed into `SignTransaction`
   `too-large` set to `true`, so that a client can tell this failure from
   others with the same code.
 
+- `FailedPrecondition`: The account has too little BCH to pay the outputs and
+  the fee (insufficient funds).
+  The call's trailer has what the transaction needs, its outputs and fee, with
+  the fee of one more input, the coin that would pay what's missing, and what
+  the coins it could spend hold, in satoshis, as `needed-satoshis` and
+  `available-satoshis`, so that a client can say how much is missing.
+
 - `Aborted`: The wallet database is closed.
 
 - `NotFound`: The account does not exist.
@@ -1114,8 +1121,12 @@ another sweep.
   twice, or not even one output holding the tokens fits in a transaction with
   its fee.
 
-- `Unknown`: The account has too little BCH to pay the outputs' BCH and the
-  fee (insufficient funds).
+- `FailedPrecondition`: The account has too little BCH to pay the outputs'
+  BCH and the fee (insufficient funds).
+  The call's trailer has what the transaction needs, its outputs and fee, with
+  the fee of one more input, the coin that would pay what's missing, and what
+  the coins it could spend hold, in satoshis, as `needed-satoshis` and
+  `available-satoshis`, so that a client can say how much is missing.
 
 - `Aborted`: The wallet database is closed.
 

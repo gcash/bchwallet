@@ -7,7 +7,9 @@ package rpcserver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -20,6 +22,8 @@ import (
 	pb "github.com/gcash/bchwallet/rpc/walletrpc"
 	"github.com/gcash/bchwallet/waddrmgr"
 	"github.com/gcash/bchwallet/wallet"
+	"github.com/gcash/bchwallet/wallet/txauthor"
+	"github.com/gcash/bchwallet/wallet/txrules"
 	"github.com/gcash/bchwallet/walletdb"
 	"github.com/gcash/bchwallet/wtxmgr"
 	"google.golang.org/grpc"
@@ -536,6 +540,87 @@ func TestTooLargeTrailer(t *testing.T) {
 	if err != nil || first(md, "too-large") != "" {
 		t.Errorf("a send that fits: got %v, trailer %v", err, md)
 	}
+}
+
+// TestInsufficientFundsTrailer checks that a send the wallet holds too little
+// BCH for fails with FailedPrecondition, telling the client, over gRPC, what it
+// needs and has in its trailer, as the wallet works them out, and not that it's
+// too large, for CreateTransaction and SweepTokens.
+func TestInsufficientFundsTrailer(t *testing.T) {
+	category := chainhash.Hash{0xca, 0x7e}
+	// The token output's 1000 satoshis go to the output sending it, so the
+	// fee comes from the plain coin, whose 100 are too few.
+	s, _ := createdWallet(t, []*wire.TxOut{
+		wire.NewTxOut(1000, nil, wire.TokenData{CategoryID: category,
+			Amount: 40, BitField: wire.HAS_AMOUNT}),
+		wire.NewTxOut(100, nil, wire.TokenData{}),
+	})
+	client := grpcClient(t, s)
+	to := strangerAddress(t, true)
+
+	w := s.wallet.Load()
+	params := w.ChainParams()
+	// check makes the call, and compares its trailer with the error the
+	// wallet itself gives, the same send made directly.
+	check := func(name string, call func(opt grpc.CallOption) error,
+		direct error) {
+
+		t.Helper()
+		var funds txauthor.InsufficientFundsError
+		if !errors.As(direct, &funds) {
+			t.Fatalf("%s: the wallet gave %v, want insufficient funds",
+				name, direct)
+		}
+		var md metadata.MD
+		err := call(grpc.Trailer(&md))
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("%s: got %v, want FailedPrecondition", name, err)
+		}
+		need, err1 := strconv.ParseInt(first(md, "needed-satoshis"), 10, 64)
+		have, err2 := strconv.ParseInt(first(md, "available-satoshis"), 10, 64)
+		if err1 != nil || err2 != nil || have != 1100 ||
+			need != int64(funds.Need) || need <= have ||
+			first(md, "too-large") != "" {
+
+			t.Errorf("%s: trailer %v; want 1100 available, %v needed, "+
+				"and not too large", name, md, funds.Need)
+		}
+	}
+
+	outputs := []*pb.CreateTransactionRequest_Output{{
+		Address: to,
+		Token: &pb.CreateTransactionRequest_TokenOutput{
+			Category: category.String(), Amount: 40},
+	}}
+	txOuts, nfts, err := requestOutputs(outputs, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, direct := w.CreateUnsignedTx(0, txOuts, nfts, 0,
+		txrules.DefaultRelayFeePerKb)
+	check("CreateTransaction", func(opt grpc.CallOption) error {
+		_, err := client.CreateTransaction(context.Background(),
+			&pb.CreateTransactionRequest{Outputs: outputs}, opt)
+		return err
+	}, direct)
+
+	addr, err := decodeAddress(to, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, direct = w.SweepTokens(0, category, nil, false, script, 0,
+		txrules.DefaultRelayFeePerKb)
+	check("SweepTokens", func(opt grpc.CallOption) error {
+		_, err := client.SweepTokens(context.Background(),
+			&pb.SweepTokensRequest{SweepToAddress: to,
+				Category: category.String(),
+				Kind:     pb.SweepTokensRequest_FUNGIBLE}, opt)
+		return err
+	}, direct)
 }
 
 // first returns the first value of key in md, or "".

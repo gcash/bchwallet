@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"errors"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,8 +97,9 @@ func errorCode(err error) codes.Code {
 	}
 
 	var tooLarge txauthor.TooLargeError
+	var funds txauthor.InsufficientFundsError
 	switch {
-	case errors.As(err, &tooLarge):
+	case errors.As(err, &tooLarge), errors.As(err, &funds):
 		return codes.FailedPrecondition
 	case errors.Is(err, wallet.ErrTokenSend):
 		return codes.InvalidArgument
@@ -972,14 +974,26 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 // errorTrailer tells the client of a call that failed with err, in the call's
 // trailer, why a send failed where a client acts on it, so that it needn't read
 // the message or take one FailedPrecondition for another: too-large set to
-// true if the transaction would be larger than nodes relay.
+// true if the transaction would be larger than nodes relay, and, if the wallet
+// has too little to pay it, what it needs and has, in satoshis, as
+// needed-satoshis and available-satoshis, so that it can say how much is
+// missing.
 func errorTrailer(ctx context.Context, err error) {
 	var tooLarge txauthor.TooLargeError
-	if !errors.As(err, &tooLarge) {
+	var funds txauthor.InsufficientFundsError
+	var md metadata.MD
+	switch {
+	case errors.As(err, &tooLarge):
+		md = metadata.Pairs("too-large", "true")
+	case errors.As(err, &funds):
+		md = metadata.Pairs(
+			"needed-satoshis", strconv.FormatInt(int64(funds.Need), 10),
+			"available-satoshis", strconv.FormatInt(int64(funds.Have), 10))
+	default:
 		return
 	}
 	// Called directly, not through a server, the call has no trailer.
-	_ = grpc.SetTrailer(ctx, metadata.Pairs("too-large", "true"))
+	_ = grpc.SetTrailer(ctx, md)
 }
 
 // authored is a transaction the wallet created, as a response gives it.

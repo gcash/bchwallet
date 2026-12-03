@@ -5,6 +5,7 @@
 package txauthor_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gcash/bchd/wire"
@@ -217,5 +218,32 @@ func TestNewUnsignedTransaction(t *testing.T) {
 			t.Errorf("Test %d: Used %d outputs from input source, Expected %d",
 				i, len(tx.Tx.TxIn), test.InputCount)
 		}
+	}
+}
+
+// TestInsufficientFunds checks that a transaction the inputs can't pay fails
+// with what it needs, the outputs and the fee with one more input, and what the
+// inputs hold.
+func TestInsufficientFunds(t *testing.T) {
+	changeSource := func() ([]byte, error) {
+		return make([]byte, txsizes.P2PKHPkScriptSize), nil
+	}
+	outputs := p2pkhOutputs(1e6)
+	_, err := NewUnsignedTransaction(outputs, 1e3,
+		makeInputSource(p2pkhOutputs(3e5, 2e5)), changeSource)
+	var funds InsufficientFundsError
+	if !errors.As(err, &funds) {
+		t.Fatalf("got %v, want InsufficientFundsError", err)
+	}
+	if _, ok := err.(InputSourceError); !ok {
+		t.Error("InsufficientFundsError isn't an InputSourceError")
+	}
+	// The fee is that of the two inputs and a third, the coin that would
+	// pay what's missing.
+	want := 1e6 + txrules.FeeForSerializeSize(1e3,
+		txsizes.EstimateSerializeSize(3, outputs, true))
+	if funds.Have != 5e5 || funds.Need != want {
+		t.Errorf("needs %v, has %v; want %v and 5e5", funds.Need,
+			funds.Have, want)
 	}
 }

@@ -38,12 +38,22 @@ type InputSourceError interface {
 	InputSourceError()
 }
 
-// Default implementation of InputSourceError.
-type insufficientFundsError struct{}
+// InsufficientFundsError is the default implementation of InputSourceError:
+// the inputs can't pay the outputs and their fee.  Need is what they need,
+// the outputs and the fee for the inputs the source had and one more, the coin
+// that would pay what's missing, and Have is what all those inputs hold, so
+// that a client can say how much is missing.
+type InsufficientFundsError struct {
+	Need bchutil.Amount
+	Have bchutil.Amount
+}
 
-func (insufficientFundsError) InputSourceError() {}
-func (insufficientFundsError) Error() string {
-	return "insufficient funds available to construct transaction"
+// InputSourceError marks the error as an InputSourceError.
+func (InsufficientFundsError) InputSourceError() {}
+
+func (e InsufficientFundsError) Error() string {
+	return fmt.Sprintf("insufficient funds available to construct "+
+		"transaction: it needs %v, the wallet has %v", e.Need, e.Have)
 }
 
 // TooLargeError is returned when the inputs that pay the outputs make a
@@ -144,7 +154,15 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, relayFeePerKb bchutil.Amount,
 			return nil, err
 		}
 		if inputAmount < targetAmount+targetFee {
-			return nil, insufficientFundsError{}
+			// The fee of one more input, so that a coin of the
+			// amount missing pays its own way.
+			withOneMore := txsizes.EstimateSerializeSize(len(inputs)+1,
+				outputs, true)
+			return nil, InsufficientFundsError{
+				Need: targetAmount + txrules.FeeForSerializeSize(
+					relayFeePerKb, withOneMore),
+				Have: inputAmount,
+			}
 		}
 
 		maxSignedSize := txsizes.EstimateSerializeSize(len(inputs), outputs, true)
