@@ -58,9 +58,9 @@ import (
 
 // Public API version constants
 const (
-	semverString = "2.3.0"
+	semverString = "2.4.0"
 	semverMajor  = 2
-	semverMinor  = 3
+	semverMinor  = 4
 	semverPatch  = 0
 )
 
