@@ -9,6 +9,7 @@ import (
 
 	chainbcmr "github.com/gcash/bchd/bcmr"
 	"github.com/gcash/bchd/chaincfg/chainhash"
+	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
 )
 
@@ -37,6 +38,34 @@ type spvSource interface {
 		quit <-chan struct{}) (int32, error)
 	SearchOutputs(scripts [][]byte, from, to int32, found func(OutputFound) bool,
 		quit <-chan struct{}) (int32, error)
+
+	// ScriptFilters reports whether the source's block filters are script
+	// filters. Those hold the locking script of every output a block creates
+	// or spends, and the category of every output with tokens, and no outpoint.
+	ScriptFilters() bool
+
+	// SearchScriptSpends is SearchSpends for outpoints that come with the
+	// locking script of their output, which is what a script filter matches a
+	// spend by. found returns the outpoints to watch from there on, each with
+	// its script.
+	SearchScriptSpends(inputs []ScriptOutPoint, from, to int32,
+		found func(SpendFound) []ScriptOutPoint, progress func(height int32),
+		quit <-chan struct{}) (int32, error)
+
+	// SearchCategoryOutputs searches for the transactions that create an output
+	// with tokens of one of the categories. found is called for each, in chain
+	// order, and returns false to end the search at that block. The height the
+	// search got to is returned as SearchOutputs returns it.
+	SearchCategoryOutputs(categories []chainhash.Hash, from, to int32,
+		found func(OutputFound) bool, quit <-chan struct{}) (int32, error)
+}
+
+// ScriptOutPoint is an outpoint with the locking script of its output, which a
+// search for the spend on script filters needs, because those filters hold the
+// script and not the outpoint.
+type ScriptOutPoint struct {
+	OutPoint wire.OutPoint
+	PkScript []byte
 }
 
 // OutputFound is a transaction a search for output scripts found.
@@ -74,13 +103,29 @@ type SPVBackend struct {
 	// authbase search's tries, for the run goroutine.
 	waiting     map[chainhash.Hash]time.Time
 	searchTried map[chainhash.Hash]retry
+
+	// On script filters, heads holds the head each token followed is at, by
+	// category, and scripts the locking script of output 0 of those heads, by
+	// transaction, which a search for the head's spend there needs.  A script
+	// goes once no token is at its head: when they moved on, burned, left the
+	// chain, aren't followed any more or were forgotten.
+	heads   map[chainhash.Hash]chainhash.Hash
+	scripts map[chainhash.Hash]*headScript
+}
+
+// headScript is the locking script of output 0 of a head, and the number of
+// tokens at that head.
+type headScript struct {
+	script []byte
+	tokens int
 }
 
 // NewSPVBackend returns a backend.  Hints can be nil on a network without a
 // table, where a search goes down to the first block.
 func NewSPVBackend(source spvSource, hints *chainbcmr.Hints) *SPVBackend {
 	return &SPVBackend{source: source, hints: hints, waiting: make(map[chainhash.Hash]time.Time),
-		searchTried: make(map[chainhash.Hash]retry)}
+		searchTried: make(map[chainhash.Hash]retry), heads: make(map[chainhash.Hash]chainhash.Hash),
+		scripts: make(map[chainhash.Hash]*headScript)}
 }
 
 // floor returns the height no walk or search for a genesis goes below or to.
@@ -215,7 +260,7 @@ func (b *SPVBackend) startFromHint(ctx context.Context, blocks *passBlocks, stat
 	if err != nil {
 		return err
 	}
-	head, err := blocks.readLink(ctx, hint.Head, hint.HeadHeight, hash)
+	head, headTx, err := blocks.readLink(ctx, hint.Head, hint.HeadHeight, hash)
 	if err != nil {
 		return err
 	}
@@ -229,13 +274,16 @@ func (b *SPVBackend) startFromHint(ctx context.Context, blocks *passBlocks, stat
 		if err != nil {
 			return err
 		}
-		older, err = blocks.readLink(ctx, hint.Publication.Txid, hint.Publication.Height, pubHash)
+		older, _, err = blocks.readLink(ctx, hint.Publication.Txid, hint.Publication.Height, pubHash)
 		if err != nil {
 			return err
 		}
 	}
 
 	state.Links = []Link{*head}
+	if !hint.Burned {
+		b.keepHead(state.Category, headTx)
+	}
 	state.Burned = hint.Burned
 	state.ScannedTo, state.ScannedHash = b.hints.Height, *scanned
 	state.Status = StatusSearching
@@ -282,16 +330,17 @@ func (p *passBlocks) release(height int32) {
 }
 
 // readLink reads a transaction from its block, with its publication, keeping the
-// block while starts that were counted for it are left.
+// block while starts that were counted for it are left.  It returns the
+// transaction too.
 func (p *passBlocks) readLink(ctx context.Context, txid chainhash.Hash, height int32,
-	hash *chainhash.Hash) (*Link, error) {
+	hash *chainhash.Hash) (*Link, *wire.MsgTx, error) {
 
 	kept, ok := p.blocks[height]
 	block := kept.block
 	if !ok || kept.hash != *hash {
 		var err error
 		if block, err = p.source.GetBlock(hash, ctx.Done()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if p.uses[height] > 0 {
 			p.blocks[height] = passBlock{*hash, block}
@@ -299,10 +348,10 @@ func (p *passBlocks) readLink(ctx context.Context, txid chainhash.Hash, height i
 	}
 	for _, tx := range block.Transactions {
 		if tx.TxHash() == txid {
-			return newLink(tx, height, *hash), nil
+			return newLink(tx, height, *hash), tx, nil
 		}
 	}
-	return nil, fmt.Errorf("transaction %v isn't in block %v", txid, hash)
+	return nil, nil, fmt.Errorf("transaction %v isn't in block %v", txid, hash)
 }
 
 // newLink returns the link of a transaction.
@@ -312,6 +361,294 @@ func newLink(tx *wire.MsgTx, height int32, blockHash chainhash.Hash) *Link {
 		link.Publication = &Publication{Hash: pub.Hash, URIs: pub.URIs}
 	}
 	return link
+}
+
+// keepHead keeps, on script filters, that the token of the category is at the
+// head tx, with the locking script of the head's output 0, which a search for
+// its spend there needs.  Regular filters match a spend by the outpoint, so
+// nothing is kept for them.
+func (b *SPVBackend) keepHead(category chainhash.Hash, tx *wire.MsgTx) {
+	if !b.source.ScriptFilters() || len(tx.TxOut) == 0 {
+		return
+	}
+	b.atHead(category, tx.TxHash(), tx.TxOut[0].PkScript)
+}
+
+// atHead keeps that the token of the category is at the head txid, whose
+// output 0 has the script, and lets go of the head it was at before.
+func (b *SPVBackend) atHead(category, txid chainhash.Hash, script []byte) {
+	if at, ok := b.heads[category]; ok {
+		if at == txid {
+			return
+		}
+		b.dropHead(category)
+	}
+	b.heads[category] = txid
+	kept, ok := b.scripts[txid]
+	if !ok {
+		kept = &headScript{script: script}
+		b.scripts[txid] = kept
+	}
+	kept.tokens++
+}
+
+// dropHead lets go of the head the token of the category is at, whose script
+// goes once no token is at it.
+func (b *SPVBackend) dropHead(category chainhash.Hash) {
+	txid, ok := b.heads[category]
+	if !ok {
+		return
+	}
+	delete(b.heads, category)
+	if kept := b.scripts[txid]; kept != nil {
+		if kept.tokens--; kept.tokens <= 0 {
+			delete(b.scripts, txid)
+		}
+	}
+}
+
+// dropUnfollowedHeads lets go of the heads that the tokens watched aren't at:
+// those of the tokens that burned, failed or aren't asked about any more, and
+// those that a reorganization took a token back from.
+func (b *SPVBackend) dropUnfollowedHeads(watching map[wire.OutPoint][]*State) {
+	if len(b.heads) == 0 {
+		return
+	}
+	followed := make(map[chainhash.Hash]chainhash.Hash)
+	for outpoint, followers := range watching {
+		for _, state := range followers {
+			followed[state.Category] = outpoint.Hash
+		}
+	}
+	for category, txid := range b.heads {
+		if at, ok := followed[category]; !ok || at != txid {
+			b.dropHead(category)
+		}
+	}
+}
+
+// headInputs returns the heads that a search on script filters looks for the
+// spends of, each with the locking script of its output 0.  A script that isn't
+// kept is read from the head's block.  A head whose script can't be read is
+// left out of watching with a warning, so that the tokens at the other heads
+// move on, and those at it try again at the next pass.  An OP_RETURN output
+// can't be spent and is left out of the inputs.  So is one with an empty
+// script: anyone can spend it, so the link after it is no longer its
+// publisher's alone, and no script filter holds its spend.  On script filters
+// a token stays at such a link, where on regular filters it is followed on.
+func (b *SPVBackend) headInputs(ctx context.Context, watching map[wire.OutPoint][]*State) []ScriptOutPoint {
+	inputs := make([]ScriptOutPoint, 0, len(watching))
+	for outpoint, followers := range watching {
+		script, err := b.headScriptOf(ctx, outpoint, followers)
+		if err != nil {
+			log.Warnf("Unable to look for a spend of %v, the authchain head of token %v: %v",
+				outpoint, followers[0].Category, err)
+			delete(watching, outpoint)
+			continue
+		}
+		if notInScriptFilters(script) {
+			if len(script) == 0 {
+				log.Debugf("The authchain link %v isn't followed on script "+
+					"filters: its output has an empty script", outpoint)
+			}
+			continue
+		}
+		inputs = append(inputs, ScriptOutPoint{OutPoint: outpoint, PkScript: script})
+	}
+	return inputs
+}
+
+// headScriptOf returns the locking script of output 0 of the head that the
+// followers are at, which an authchain link always is, as kept or else read
+// from the head's block, and keeps it for each of them.  It fails when the
+// block can't be read, or the head isn't in it or has no output.
+func (b *SPVBackend) headScriptOf(ctx context.Context, outpoint wire.OutPoint,
+	followers []*State) ([]byte, error) {
+
+	if kept, ok := b.scripts[outpoint.Hash]; ok {
+		for _, state := range followers {
+			b.atHead(state.Category, outpoint.Hash, kept.script)
+		}
+		return kept.script, nil
+	}
+	blockHash := followers[0].Head().BlockHash
+	block, err := b.source.GetBlock(&blockHash, ctx.Done())
+	if err != nil {
+		return nil, err
+	}
+	for _, tx := range block.Transactions {
+		if tx.TxHash() != outpoint.Hash {
+			continue
+		}
+		if len(tx.TxOut) == 0 {
+			return nil, fmt.Errorf("transaction %v has no output", outpoint.Hash)
+		}
+		for _, state := range followers {
+			b.keepHead(state.Category, tx)
+		}
+		return tx.TxOut[0].PkScript, nil
+	}
+	return nil, fmt.Errorf("transaction %v isn't in block %v", outpoint.Hash, blockHash)
+}
+
+// notInScriptFilters reports whether a script is one no script filter holds:
+// it's empty, or a data carrier that starts with OP_RETURN.  A data carrier
+// can't be spent.  An empty script can be, by anyone, but a spend of it can't
+// be searched for on script filters.
+func notInScriptFilters(script []byte) bool {
+	return len(script) == 0 || script[0] == txscript.OP_RETURN
+}
+
+// carriesCategory reports whether the transaction creates an output with tokens
+// of the category.
+func carriesCategory(tx *wire.MsgTx, category chainhash.Hash) bool {
+	for _, out := range tx.TxOut {
+		if out.TokenData.IsEmpty() {
+			continue
+		}
+		if chainhash.Hash(out.TokenData.CategoryID) == category {
+			return true
+		}
+	}
+	return false
+}
+
+// searchMissed is the height a search returns when it finishes no block: one
+// step before from, in the direction from goes toward to.
+func searchMissed(from, to int32) int32 {
+	if from > to {
+		return from + 1
+	}
+	return from - 1
+}
+
+// searchGenesisSpends searches for the spends that are the geneses of the
+// outpoints, each {category, 0}. On regular filters that is a search for those
+// outpoints. On script filters a block filter holds no outpoint, and tokens of
+// a category exist only from its genesis on, so the range is searched upward,
+// whichever way it was given, for the first block that creates an output of
+// the category.  That block holds the genesis if the range does, though it can
+// list a transfer of the category before the genesis, so a transfer has the
+// block read for it.  A block that holds only transfers shows the genesis to
+// be below the range, as a range that starts above it would have it, and the
+// category is searched for no further, rather than in every block that
+// carries it.
+func (b *SPVBackend) searchGenesisSpends(ctx context.Context, outpoints []wire.OutPoint,
+	from, to int32, found func(SpendFound) []wire.OutPoint) (int32, error) {
+
+	if !b.source.ScriptFilters() {
+		return b.source.SearchSpends(outpoints, from, to, found, nil, ctx.Done())
+	}
+
+	low, high := min(from, to), max(from, to)
+	remaining := make(map[chainhash.Hash]struct{}, len(outpoints))
+	for _, outpoint := range outpoints {
+		remaining[outpoint.Hash] = struct{}{}
+	}
+	// Nothing looked at yet: one below the first block of the upward search.
+	reached := low - 1
+	for len(remaining) > 0 && low <= high {
+		categories := make([]chainhash.Hash, 0, len(remaining))
+		for category := range remaining {
+			categories = append(categories, category)
+		}
+		var settled bool
+		var readErr error
+		height, err := b.source.SearchCategoryOutputs(categories, low, high, func(output OutputFound) bool {
+			var done []chainhash.Hash
+			for category := range remaining {
+				if !carriesCategory(output.Tx, category) {
+					continue
+				}
+				genesis := output.Tx
+				if _, ok := chainbcmr.FindGenesis(genesis, category); !ok {
+					genesis, readErr = b.blockGenesis(ctx, output.BlockHash, category)
+					if readErr != nil {
+						return false
+					}
+				}
+				if genesis != nil {
+					found(SpendFound{
+						OutPoint:  wire.OutPoint{Hash: category},
+						Tx:        genesis,
+						Height:    output.Height,
+						BlockHash: output.BlockHash,
+					})
+				}
+				done = append(done, category)
+			}
+			for _, category := range done {
+				delete(remaining, category)
+			}
+			settled = settled || len(done) > 0
+			// Stop on this block when it settled a category, so that the
+			// search goes on without it, and another category's genesis in
+			// the same block is seen from the start of it.
+			return len(done) == 0
+		}, ctx.Done())
+		if readErr != nil {
+			// The block it stopped on wasn't looked at to its end.
+			return height - 1, readErr
+		}
+		if err != nil {
+			return height, err
+		}
+		reached = height
+		if !settled {
+			break
+		}
+		low = height
+	}
+	return reached, nil
+}
+
+// blockGenesis returns the genesis of the category in the block, or nil when
+// the block doesn't hold it.
+func (b *SPVBackend) blockGenesis(ctx context.Context, blockHash, category chainhash.Hash) (*wire.MsgTx, error) {
+	block, err := b.source.GetBlock(&blockHash, ctx.Done())
+	if err != nil {
+		return nil, err
+	}
+	for _, tx := range block.Transactions {
+		if _, ok := chainbcmr.FindGenesis(tx, category); ok {
+			return tx, nil
+		}
+	}
+	return nil, nil
+}
+
+// searchLinkSpends searches for the spends of authchain links. On regular
+// filters that is a search for the outpoints. On script filters it is one for
+// the inputs, which headInputs gives, each matched by the locking script of its
+// output, and with none there is nothing to search for.  The links that found
+// moves the tokens on to are watched with the scripts kept for them, unless no
+// script filter can hold their spends, as headInputs leaves those out too.
+func (b *SPVBackend) searchLinkSpends(ctx context.Context, outpoints []wire.OutPoint,
+	inputs []ScriptOutPoint, from, to int32,
+	found func(SpendFound) []wire.OutPoint, progress func(height int32)) (int32, error) {
+
+	if !b.source.ScriptFilters() {
+		return b.source.SearchSpends(outpoints, from, to, found, progress, ctx.Done())
+	}
+	if len(inputs) == 0 {
+		return searchMissed(from, to), nil
+	}
+	return b.source.SearchScriptSpends(inputs, from, to, func(spend SpendFound) []ScriptOutPoint {
+		next := found(spend)
+		watched := make([]ScriptOutPoint, 0, len(next))
+		for _, outpoint := range next {
+			kept, ok := b.scripts[outpoint.Hash]
+			if !ok {
+				log.Warnf("Unable to look for a spend of %v: the script of its output isn't known", outpoint)
+				continue
+			}
+			if notInScriptFilters(kept.script) {
+				continue
+			}
+			watched = append(watched, ScriptOutPoint{OutPoint: outpoint, PkScript: kept.script})
+		}
+		return watched
+	}, progress, ctx.Done())
 }
 
 // searchGeneses finds the genesis of each token, down from the tip.  The hints
@@ -330,7 +667,7 @@ func (b *SPVBackend) searchGeneses(ctx context.Context, states []*State) error {
 	// unknown holds the tokens whose genesis was found but couldn't be used.
 	unknown := make(map[chainhash.Hash]struct{})
 	outpoints, found := b.genesisFinder(ctx, states, unknown)
-	if _, err = b.source.SearchSpends(outpoints, tip, bottom, found, nil, ctx.Done()); err != nil {
+	if _, err = b.searchGenesisSpends(ctx, outpoints, tip, bottom, found); err != nil {
 		return err
 	}
 	covered, coveredHash, same, err := b.searchNewBlocks(ctx, states, tip, tipHash, found)
@@ -387,6 +724,9 @@ func (b *SPVBackend) genesisFinder(ctx context.Context, states []*State,
 		state.Links = []Link{*newLink(spend.Tx, spend.Height, spend.BlockHash)}
 		delete(b.waiting, state.Category)
 		state.Burned = chainbcmr.IsBurn(spend.Tx)
+		if !state.Burned {
+			b.keepHead(state.Category, spend.Tx)
+		}
 		state.ScannedTo, state.ScannedHash = spend.Height-1, *before
 		state.Status = StatusSearching
 		state.AuthbaseScripts, state.GenesisHeight = nil, spend.Height
@@ -461,7 +801,7 @@ func (b *SPVBackend) checkFailed(ctx context.Context, all []*State, save func(*S
 	}
 	unknown := make(map[chainhash.Hash]struct{})
 	outpoints, found := b.genesisFinder(ctx, states, unknown)
-	if _, err := b.source.SearchSpends(outpoints, from, tip, found, nil, ctx.Done()); err != nil {
+	if _, err := b.searchGenesisSpends(ctx, outpoints, from, tip, found); err != nil {
 		return err
 	}
 	for _, state := range states {
@@ -499,7 +839,7 @@ func (b *SPVBackend) searchNewBlocks(ctx context.Context, states []*State, tip i
 			}
 		}
 		if len(outpoints) != 0 {
-			_, err = b.source.SearchSpends(outpoints, tip+1, now, found, nil, ctx.Done())
+			_, err = b.searchGenesisSpends(ctx, outpoints, tip+1, now, found)
 			if err != nil {
 				return tip, tipHash, false, err
 			}
@@ -510,10 +850,11 @@ func (b *SPVBackend) searchNewBlocks(ctx context.Context, states []*State, tip i
 }
 
 // Forget has a token that waits try again at the next cycle, as asking for it
-// does, its authbase search too.
+// does, its authbase search too, and lets go of its head.
 func (b *SPVBackend) Forget(category chainhash.Hash) {
 	delete(b.waiting, category)
 	delete(b.searchTried, category)
+	b.dropHead(category)
 }
 
 // Advance checks each state against the chain, then follows every head that can
@@ -556,6 +897,20 @@ func (b *SPVBackend) Advance(ctx context.Context, states []*State, save func(*St
 		watching[outpoint] = append(watching[outpoint], state)
 		from = min(from, state.ScannedTo+1)
 	}
+	b.dropUnfollowedHeads(watching)
+
+	// On script filters a head whose script can't be read holds up only the
+	// tokens at it, which are left out of this pass.
+	var inputs []ScriptOutPoint
+	if from <= tip && b.source.ScriptFilters() {
+		inputs = b.headInputs(ctx, watching)
+		from = tip + 1
+		for _, followers := range watching {
+			for _, state := range followers {
+				from = min(from, state.ScannedTo+1)
+			}
+		}
+	}
 	if len(watching) == 0 {
 		return b.searchAuthbases(ctx, states, save)
 	}
@@ -595,8 +950,11 @@ func (b *SPVBackend) Advance(ctx context.Context, states []*State, save func(*St
 					state.trimLinks()
 					state.Burned = burned
 					if burned {
+						b.dropHead(state.Category)
 						state.ScannedTo, state.ScannedHash = spend.Height, spend.BlockHash
 						save(state)
+					} else {
+						b.keepHead(state.Category, spend.Tx)
 					}
 				}
 				if burned {
@@ -625,7 +983,7 @@ func (b *SPVBackend) Advance(ctx context.Context, states []*State, save func(*St
 				log.Warnf("Unable to save a token search: %v", err)
 			}
 		}
-		reached, err := b.source.SearchSpends(outpoints, from, tip, follow, progress, ctx.Done())
+		reached, err := b.searchLinkSpends(ctx, outpoints, inputs, from, tip, follow, progress)
 		if err != nil {
 			// What was scanned stays scanned, and a failure to keep it
 			// only costs scanning it again.
