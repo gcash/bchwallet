@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -59,6 +62,40 @@ func NewNeutrinoClient(chainParams *chaincfg.Params,
 		CS:          chainService,
 		chainParams: chainParams,
 	}
+}
+
+// filterHeaderFiles names the file neutrino keeps the filter headers of each
+// filter type in, in its data directory.
+var filterHeaderFiles = map[wire.FilterType]string{
+	wire.GCSFilterRegular: "reg_filter_headers.bin",
+	wire.GCSFilterScripts: "script_filter_headers.bin",
+}
+
+// RemoveOtherFilterHeaders removes the filter headers of the filter types
+// other than filterType from a neutrino data directory, before a chain
+// service that syncs filterType opens it.  A chain service rolls back only
+// the filter headers of the type it syncs when a reorg disconnects blocks,
+// while the rollback of the block headers removes those blocks from the index
+// that all header stores share.  The filter headers of another type can then
+// be left with a tip that the index no longer knows, and a chain service that
+// syncs that type later fails to open them.  Once removed, they are synced
+// anew from the genesis block when that type is synced again.
+func RemoveOtherFilterHeaders(dataDir string, filterType wire.FilterType) error {
+	for fType, name := range filterHeaderFiles {
+		if fType == filterType {
+			continue
+		}
+		err := os.Remove(filepath.Join(dataDir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		log.Infof("Removed the filter headers of filter type %v, which "+
+			"are synced anew when that type is used again", fType)
+	}
+	return nil
 }
 
 // BackEnd returns the name of the driver.
@@ -244,8 +281,11 @@ func (s *NeutrinoClient) FilterBlocks(
 	blockFilterer := NewBlockFilterer(s.chainParams, req)
 
 	// Construct the watchlist using the addresses and outpoints contained
-	// in the filter blocks request.
-	watchList, err := buildFilterBlocksWatchList(req)
+	// in the filter blocks request, as the filters the chain service syncs
+	// hold them.
+	watchList, err := buildFilterBlocksWatchList(
+		req, s.CS.FilterType() == wire.GCSFilterScripts,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -343,14 +383,47 @@ func (s *NeutrinoClient) FilterBlocks(
 // buildFilterBlocksWatchList constructs a watchlist used for matching against a
 // cfilter from a FilterBlocksRequest. The watchlist will be populated with all
 // external addresses, internal addresses, and outpoints contained in the
-// request.
-func buildFilterBlocksWatchList(req *FilterBlocksRequest) ([][]byte, error) {
+// request.  For script filters (filter type 1) it holds the key of the script
+// of each address and of the script each outpoint pays: a script filter lists
+// the script of each output its block spends, so the spend of a watched
+// outpoint matches by its script, and the outpoints aren't listed.
+func buildFilterBlocksWatchList(req *FilterBlocksRequest,
+	scriptFilters bool) ([][]byte, error) {
+
 	// Construct a watch list containing the script addresses of all
 	// internal and external addresses that were requested, in addition to
 	// the set of outpoints currently being watched.
 	if req.Watch != nil {
 		// Prebuilt, outpoints and all, and only read.
+		if scriptFilters {
+			return req.Watch.ScriptKeys, nil
+		}
 		return req.Watch.Scripts, nil
+	}
+	if scriptFilters {
+		watchList := make([][]byte, 0, len(req.ExternalAddrs)+
+			len(req.InternalAddrs)+len(req.WatchedOutPoints))
+		for _, addrs := range []map[waddrmgr.ScopedIndex]bchutil.Address{
+			req.ExternalAddrs, req.InternalAddrs,
+		} {
+			for _, addr := range addrs {
+				script, err := txscript.PayToAddrScript(addr)
+				if err != nil {
+					return nil, err
+				}
+				key := builder.ScriptKey(script)
+				watchList = append(watchList, key[:])
+			}
+		}
+		for _, out := range req.WatchedOutPoints {
+			script, err := watchedOutPointScript(out)
+			if err != nil {
+				return nil, err
+			}
+			key := builder.ScriptKey(script)
+			watchList = append(watchList, key[:])
+		}
+		return watchList, nil
 	}
 
 	watchListSize := len(req.ExternalAddrs) +
@@ -380,18 +453,29 @@ func buildFilterBlocksWatchList(req *FilterBlocksRequest) ([][]byte, error) {
 	return appendWatchedOutPoints(watchList, req.WatchedOutPoints)
 }
 
-// appendWatchedOutPoints adds the script each watched outpoint pays and the
-// outpoint itself to the watch list.
-func appendWatchedOutPoints(watchList [][]byte,
-	watched map[wire.OutPoint]bchutil.Address) ([][]byte, error) {
+// watchedOutPointScript returns the locking script a watched outpoint is
+// matched by. The script is the output's own when it was stored with the
+// outpoint. An empty script is an outpoint a caller filled only with an
+// address, and the script that address pays is used then.
+func watchedOutPointScript(out WatchedOutput) ([]byte, error) {
+	if len(out.PkScript) != 0 {
+		return out.PkScript, nil
+	}
+	return txscript.PayToAddrScript(out.Addr)
+}
 
-	for op, addr := range watched {
-		addr, err := txscript.PayToAddrScript(addr)
+// appendWatchedOutPoints adds the locking script of each watched outpoint
+// and the outpoint itself to the watch list.
+func appendWatchedOutPoints(watchList [][]byte,
+	watched map[wire.OutPoint]WatchedOutput) ([][]byte, error) {
+
+	for op, out := range watched {
+		script, err := watchedOutPointScript(out)
 		if err != nil {
 			return nil, err
 		}
 
-		watchList = append(watchList, addr)
+		watchList = append(watchList, script)
 
 		var buf bytes.Buffer
 		if err := op.Serialize(&buf); err != nil {
@@ -416,8 +500,9 @@ const (
 // the client stopped.
 var errClientStopped = errors.New("neutrino client stopped")
 
-// pollCFilter fetches the regular filter of the block with the given hash,
-// trying again until it gets it, interrupt is closed or quit is. The filter
+// pollCFilter fetches the filter of the block with the given hash, of the type
+// the chain service syncs, trying again until it gets it, interrupt is closed
+// or quit is. The filter
 // headers may lag behind the highest known block header, and a filter that no
 // peer sent says nothing about the block, so the caller mustn't go past the
 // block without it.
@@ -428,7 +513,7 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash, interrupt,
 	err := retryFetch(fmt.Sprintf("filter of block %v", hash), func() error {
 		var err error
 		filter, err = s.CS.GetCFilter(
-			*hash, wire.GCSFilterRegular, neutrino.OptimisticBatch(),
+			*hash, s.CS.FilterType(), neutrino.OptimisticBatch(),
 		)
 		if err == nil && filter == nil {
 			err = errors.New("no filter")
@@ -472,7 +557,7 @@ func retryFetch(what string, fetch func() error, interrupt,
 
 // Rescan replicates the RPC client's Rescan command.
 func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []bchutil.Address,
-	outPoints map[wire.OutPoint]bchutil.Address) error {
+	outPoints map[wire.OutPoint]WatchedOutput) error {
 
 	s.clientMtx.Lock()
 
@@ -553,15 +638,15 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []bchutil.Addre
 	}
 
 	var inputsToWatch []neutrino.InputWithScript
-	for op, addr := range outPoints {
-		addrScript, err := txscript.PayToAddrScript(addr)
+	for op, out := range outPoints {
+		pkScript, err := watchedOutPointScript(out)
 		if err != nil {
 			return err
 		}
 
 		inputsToWatch = append(inputsToWatch, neutrino.InputWithScript{
 			OutPoint: op,
-			PkScript: addrScript,
+			PkScript: pkScript,
 		})
 	}
 
