@@ -626,6 +626,8 @@ message ValidateAddressRequest {
 message ValidateAddressResponse {
 	bool valid = 1;
 	bool token_aware = 2; // The address is in its token-aware form.
+	bool legacy = 3; // The address is in the legacy, base58 form.
+	bool script_hash = 4; // It pays a script by its hash (P2SH), not a key.
 }
 
 message GenerateMnemonicSeedRequest {

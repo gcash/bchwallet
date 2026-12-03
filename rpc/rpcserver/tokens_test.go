@@ -86,6 +86,79 @@ func TestTokenAwareAddresses(t *testing.T) {
 	}
 }
 
+// TestValidateAddressForms checks that ValidateAddress says which addresses are
+// legacy and which pay a script by its hash, in every form, so that a client
+// can refuse a legacy script address, which may be a BTC one.
+func TestValidateAddressForms(t *testing.T) {
+	s := newNetworkTestServer(t, &addressChain{})
+	ctx := context.Background()
+	params := s.wallet.Load().ChainParams()
+	hash := bytes.Repeat([]byte{0x5a}, 20)
+	key, err := bchutil.NewAddressPubKeyHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := bchutil.NewAddressScriptHashFromHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script32, err := bchutil.NewAddressScriptHash32FromHash(
+		bytes.Repeat([]byte{0x5a}, 32), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKey, err := bchutil.NewLegacyAddressPubKeyHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyScript, err := bchutil.NewLegacyAddressScriptHashFromHash(hash,
+		params)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name               string
+		address            string
+		tokenAware, legacy bool
+		scriptHash         bool
+	}{
+		{"CashAddr key", key.EncodeCashAddress(false), false, false, false},
+		{"token-aware key", key.EncodeCashAddress(true), true, false, false},
+		{"CashAddr script", script.EncodeCashAddress(false), false, false,
+			true},
+		{"token-aware script", script.EncodeCashAddress(true), true, false,
+			true},
+		{"32-byte script", script32.EncodeCashAddress(false), false, false,
+			true},
+		{"legacy key", legacyKey.EncodeAddress(), false, true, false},
+		{"legacy script", legacyScript.EncodeAddress(), false, true, true},
+	}
+	for _, test := range tests {
+		resp, err := s.ValidateAddress(ctx,
+			&pb.ValidateAddressRequest{Address: test.address})
+		if err != nil || !resp.Valid || resp.TokenAware != test.tokenAware ||
+			resp.Legacy != test.legacy || resp.ScriptHash != test.scriptHash {
+
+			t.Errorf("%s %s: got %v, %v; want token-aware %v, legacy "+
+				"%v, script hash %v", test.name, test.address, resp, err,
+				test.tokenAware, test.legacy, test.scriptHash)
+		}
+	}
+
+	// A legacy address of another network isn't valid, nor said legacy.
+	otherKey, err := bchutil.NewLegacyAddressPubKeyHash(hash,
+		&chaincfg.TestNet3Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := s.ValidateAddress(ctx,
+		&pb.ValidateAddressRequest{Address: otherKey.EncodeAddress()})
+	if err != nil || resp.Valid || resp.Legacy {
+		t.Errorf("a testnet legacy address: got %v, %v", resp, err)
+	}
+}
+
 // TestMarshalTokens checks that tokens are marshaled with their category in the
 // byte order of transaction IDs, as explorers show it, and that an output
 // without tokens leaves the field unset.

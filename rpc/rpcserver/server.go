@@ -1592,10 +1592,20 @@ func (s *walletServer) ValidateAddress(ctx context.Context, req *pb.ValidateAddr
 		return &pb.ValidateAddressResponse{}, nil
 	}
 	t, ok := addr.(bchutil.TokenAwareAddress)
-	return &pb.ValidateAddressResponse{
+	resp := &pb.ValidateAddressResponse{
 		Valid:      true,
 		TokenAware: ok && t.IsTokenAware(),
-	}, nil
+	}
+	switch addr.(type) {
+	case *bchutil.LegacyAddressPubKeyHash:
+		resp.Legacy = true
+	case *bchutil.LegacyAddressScriptHash:
+		resp.Legacy = true
+		resp.ScriptHash = true
+	case *bchutil.AddressScriptHash, *bchutil.AddressScriptHash32:
+		resp.ScriptHash = true
+	}
+	return resp, nil
 }
 
 func marshalTransactionInputs(v []wallet.TransactionSummaryInput) []*pb.TransactionDetails_Input {

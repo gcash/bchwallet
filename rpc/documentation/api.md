@@ -1341,6 +1341,14 @@ implementing it.
 - `bool token_aware`: Whether the address is in its token-aware form, which a
   sender of CashTokens needs.
 
+- `bool legacy`: Whether the address is in the legacy, base58 form, rather than
+  CashAddr.
+
+- `bool script_hash`: Whether the address pays a script by its hash (P2SH),
+  rather than a public key.  A legacy script address may well be a BTC one,
+  wrapping a SegWit script that BCH sent to it can't be spent from easily, so
+  a client can refuse it and ask for a CashAddr address.
+
 **Expected errors:**
 
 **Stability:** Unstable
