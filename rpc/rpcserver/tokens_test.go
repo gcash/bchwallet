@@ -86,6 +86,82 @@ func TestTokenAwareAddresses(t *testing.T) {
 	}
 }
 
+// TestCurrentAddressLegacy checks that CurrentAddress gives the current address
+// in its legacy form too, with the same key and network, whichever form was
+// asked for.
+func TestCurrentAddressLegacy(t *testing.T) {
+	s := newNetworkTestServer(t, &addressChain{})
+	ctx := context.Background()
+	params := s.wallet.Load().ChainParams()
+
+	for _, tokenAware := range []bool{false, true} {
+		resp, err := s.CurrentAddress(ctx,
+			&pb.CurrentAddressRequest{TokenAware: tokenAware})
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr, err := bchutil.DecodeAddress(resp.Address, params)
+		if err != nil {
+			t.Fatalf("%s: %v", resp.Address, err)
+		}
+		legacy, err := bchutil.DecodeAddress(resp.LegacyAddress, params)
+		if err != nil {
+			t.Fatalf("token-aware %v: legacy address %q: %v", tokenAware,
+				resp.LegacyAddress, err)
+		}
+		if _, ok := legacy.(*bchutil.LegacyAddressPubKeyHash); !ok {
+			t.Errorf("token-aware %v: legacy address %s is a %T",
+				tokenAware, resp.LegacyAddress, legacy)
+		}
+		if !legacy.IsForNet(params) {
+			t.Errorf("token-aware %v: legacy address %s is for another network",
+				tokenAware, resp.LegacyAddress)
+		}
+		if !strings.HasPrefix(resp.LegacyAddress, "1") {
+			t.Errorf("token-aware %v: legacy address %s doesn't start with 1",
+				tokenAware, resp.LegacyAddress)
+		}
+		if !bytes.Equal(legacy.ScriptAddress(), addr.ScriptAddress()) {
+			t.Errorf("token-aware %v: legacy address %s has another key than %s",
+				tokenAware, resp.LegacyAddress, resp.Address)
+		}
+	}
+}
+
+// TestLegacyAddressForms checks that legacyAddress writes a key address in the
+// legacy form of the network given, and gives none for a script address.
+func TestLegacyAddressForms(t *testing.T) {
+	hash := bytes.Repeat([]byte{0x5a}, 20)
+	params := &chaincfg.TestNet3Params
+	key, err := bchutil.NewAddressPubKeyHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := legacyAddress(key, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := bchutil.NewLegacyAddressPubKeyHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy != want.EncodeAddress() {
+		t.Errorf("legacy address %s, want %s", legacy, want.EncodeAddress())
+	}
+	if legacy[0] != 'm' && legacy[0] != 'n' {
+		t.Errorf("testnet legacy address %s doesn't start with m or n", legacy)
+	}
+
+	script, err := bchutil.NewAddressScriptHashFromHash(hash, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err = legacyAddress(script, params)
+	if err != nil || legacy != "" {
+		t.Errorf("script address: legacy address %q, %v, want none", legacy, err)
+	}
+}
+
 // TestValidateAddressForms checks that ValidateAddress says which addresses are
 // legacy and which pay a script by its hash, in every form, so that a client
 // can refuse a legacy script address, which may be a BTC one.

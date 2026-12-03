@@ -517,6 +517,11 @@ The `CurrentAddress` method generates the last unused external address in the ac
 
 - `string address`: The payment address string.
 
+- `string legacy_address`: The same address in the legacy form, which older
+  wallets and services ask for, whether or not `token_aware` was set. It is
+  empty for an address that isn't pay-to-pubkey-hash, as a legacy script
+  address may be a BTC one.
+
 **Expected errors:**
 
 - `Aborted`: The wallet database is closed.

@@ -471,7 +471,8 @@ func (s *walletServer) NextAddress(ctx context.Context, req *pb.NextAddressReque
 func (s *walletServer) CurrentAddress(ctx context.Context, req *pb.CurrentAddressRequest) (
 	*pb.CurrentAddressResponse, error) {
 
-	addr, err := s.wallet.Load().CurrentAddress(req.Account, waddrmgr.KeyScopeBIP0044)
+	w := s.wallet.Load()
+	addr, err := w.CurrentAddress(req.Account, waddrmgr.KeyScopeBIP0044)
 	if err != nil {
 		return nil, translateError(err)
 	}
@@ -480,7 +481,28 @@ func (s *walletServer) CurrentAddress(ctx context.Context, req *pb.CurrentAddres
 	if err != nil {
 		return nil, err
 	}
-	return &pb.CurrentAddressResponse{Address: address}, nil
+	legacy, err := legacyAddress(addr, w.ChainParams())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.CurrentAddressResponse{Address: address, LegacyAddress: legacy},
+		nil
+}
+
+// legacyAddress returns the legacy encoding of addr, a 1 address on mainnet, or
+// an empty string if addr isn't pay-to-pubkey-hash. The wallet's own addresses
+// all are, and a legacy script address is one clients refuse to pay, as it may
+// be a BTC one.
+func legacyAddress(addr bchutil.Address, params *chaincfg.Params) (string, error) {
+	if _, ok := addr.(*bchutil.AddressPubKeyHash); !ok {
+		return "", nil
+	}
+	legacy, err := bchutil.NewLegacyAddressPubKeyHash(addr.ScriptAddress(), params)
+	if err != nil {
+		return "", status.Errorf(codes.Internal,
+			"address %v has no legacy form: %v", addr, err)
+	}
+	return legacy.EncodeAddress(), nil
 }
 
 // encodeAddress returns the string encoding of addr, in its token-aware form if

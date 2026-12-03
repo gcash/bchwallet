@@ -332,6 +332,7 @@ message CurrentAddressRequest {
 }
 message CurrentAddressResponse {
 	string address = 1;
+	string legacy_address = 2; // The same address in the legacy form, which older wallets ask for; empty if it has none.
 }
 
 message GetTransactionsRequest {
