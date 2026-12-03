@@ -42,6 +42,19 @@ func OutputDustThreshold(output *wire.TxOut, relayFeePerKb bchutil.Amount) bchut
 	return dustThreshold(output.SerializeSize()+148, relayFeePerKb)
 }
 
+// TokenOutputFloor is the least BCH the wallet puts on an output with tokens
+// when it isn't asked for an amount, as mainnet-js wallets attach and other
+// wallets expect, so that a token sent or kept as change carries enough to be
+// moved again without first adding BCH for its dust limit.
+const TokenOutputFloor bchutil.Amount = 1000
+
+// TokenOutputValue is the BCH the wallet puts on output, which holds tokens,
+// when it isn't asked for an amount: TokenOutputFloor, or the output's dust
+// threshold where that's higher, as it is for a large NFT commitment.
+func TokenOutputValue(output *wire.TxOut, relayFeePerKb bchutil.Amount) bchutil.Amount {
+	return max(TokenOutputFloor, OutputDustThreshold(output, relayFeePerKb))
+}
+
 // dustThreshold returns the dust threshold of an output whose serialized size,
 // plus that of an input that redeems it, is totalSize.
 func dustThreshold(totalSize int, relayFeePerKb bchutil.Amount) bchutil.Amount {

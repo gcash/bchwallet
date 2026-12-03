@@ -351,7 +351,7 @@ func sendsTokens(outputs []*wire.TxOut, nfts []*wire.OutPoint) bool {
 // tokens that the sent NFTs' outputs don't provide come from outputs without
 // NFTs, largest first, and then from the other outputs with NFTs, so that all
 // the fungible tokens TokenBalances counts can be sent.  An output with tokens
-// and no value gets its dust threshold.
+// and no value, the token change among them, gets txrules.TokenOutputValue.
 func spendTokens(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 	eligible []wtxmgr.Credit, changeScript []byte) ([]wtxmgr.Credit,
 	[]*wire.TxOut, error) {
@@ -487,7 +487,8 @@ func spendTokens(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 			txrules.DefaultRelayFeePerKb)
 		switch {
 		case out.Value == 0:
-			out.Value = int64(threshold)
+			out.Value = int64(txrules.TokenOutputValue(out,
+				txrules.DefaultRelayFeePerKb))
 		case bchutil.Amount(out.Value) < threshold:
 			return nil, nil, fmt.Errorf("%w: an output with these "+
 				"tokens needs at least %v, not %v", ErrTokenSend,

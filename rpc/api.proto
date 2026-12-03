@@ -405,7 +405,7 @@ message FundTransactionResponse {
 message CreateTransactionRequest {
 	message Output {
 		string address = 1; // Token-aware if the output sends tokens.
-		int64 amount = 2; // 0 for an output with tokens means its dust minimum.
+		int64 amount = 2; // 0 for an output with tokens means 1000 satoshis, or its dust minimum where that's higher.
 		TokenOutput token = 3; // Unset to send no tokens.
 	}
 	// The tokens an output sends.

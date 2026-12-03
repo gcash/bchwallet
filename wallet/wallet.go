@@ -1466,7 +1466,9 @@ func (w *Wallet) CreateSimpleTx(account uint32, outputs []*wire.TxOut,
 // TokenData, and the NFT held by the account's output at nfts[i], for output
 // i, if that isn't nil.  The account's outputs that hold the tokens are spent,
 // the tokens left over return to the wallet, and an output with tokens and no
-// value gets its dust threshold.  Errors with the tokens wrap ErrTokenSend.
+// value, the token change among them, gets txrules.TokenOutputValue: 1000
+// satoshis, or its dust threshold where that's higher.  Errors with the tokens
+// wrap ErrTokenSend.
 func (w *Wallet) CreateUnsignedTx(account uint32, outputs []*wire.TxOut,
 	nfts []*wire.OutPoint, minconf int32, satPerKb bchutil.Amount) (
 	*txauthor.AuthoredTx, error) {

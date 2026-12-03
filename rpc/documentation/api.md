@@ -871,8 +871,9 @@ passed into `SignTransaction`
       needs the address in its token-aware form.
   
     - `int64 amount`: The amount to pay in satoshis, at least the dust limit
-      (546 satoshis to a P2PKH address). 0 for an output with tokens pays its
-      dust limit, which its tokens raise.
+      (546 satoshis to a P2PKH address). 0 for an output with tokens pays 1000
+      satoshis, as other wallets attach to tokens, or its dust limit where
+      that's higher, which its tokens raise.
 
     - `TokenOutput token`: The CashTokens the output sends, or unset to send
       none.
@@ -892,7 +893,8 @@ passed into `SignTransaction`
   to send, and for the fungible amounts they don't cover, those holding only
   fungible tokens, largest first, and then those holding them with an NFT,
   which goes back to the wallet as it is.  The tokens left over go back to the
-  wallet too.
+  wallet too, each output of them with 1000 satoshis, or its dust limit where
+  that's higher.
 
 - `int32 required_confirmations`: The minimum number of block confirmations
   needed to consider including an output in the return set.  This may not be

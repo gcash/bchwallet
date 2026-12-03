@@ -47,3 +47,35 @@ func TestTokenOutputDust(t *testing.T) {
 			token.Value)
 	}
 }
+
+// TestTokenOutputValue checks the BCH the wallet puts on an output with tokens
+// that asks for none: 1000 satoshis, though its dust threshold is less, and
+// its dust threshold where that's more, as for a 128-byte NFT commitment.
+func TestTokenOutputValue(t *testing.T) {
+	script := append(append([]byte{0x76, 0xa9, 0x14}, bytes.Repeat([]byte{0x42}, 20)...),
+		0x88, 0xac)
+	small := wire.NewTxOut(0, script, wire.TokenData{
+		CategoryID: [32]byte{1},
+		Amount:     1,
+		BitField:   wire.HAS_AMOUNT,
+	})
+	if threshold := OutputDustThreshold(small, DefaultRelayFeePerKb); threshold >= TokenOutputFloor {
+		t.Fatalf("a small token output's dust threshold %v isn't below the floor", threshold)
+	}
+	if v := TokenOutputValue(small, DefaultRelayFeePerKb); v != TokenOutputFloor {
+		t.Errorf("a small token output gets %v, want %v", v, TokenOutputFloor)
+	}
+
+	large := wire.NewTxOut(0, script, wire.TokenData{
+		CategoryID: [32]byte{1},
+		Commitment: bytes.Repeat([]byte{0x7e}, 128),
+		BitField:   wire.HAS_NFT | wire.HAS_COMMITMENT_LENGTH,
+	})
+	threshold := OutputDustThreshold(large, DefaultRelayFeePerKb)
+	if threshold <= TokenOutputFloor {
+		t.Fatalf("a 128-byte commitment's dust threshold %v isn't above the floor", threshold)
+	}
+	if v := TokenOutputValue(large, DefaultRelayFeePerKb); v != threshold {
+		t.Errorf("a 128-byte commitment gets %v, want its threshold %v", v, threshold)
+	}
+}

@@ -741,8 +741,8 @@ func TestCreateUnsignedTokenTx(t *testing.T) {
 		return wire.TokenData{CategoryID: category, Amount: amount,
 			BitField: wire.HAS_AMOUNT}
 	}
-	// The outputs with the tokens hold less than the dust thresholds of
-	// the two outputs with tokens, so BCH is spent too.
+	// The outputs with the tokens hold less than the 1000 satoshis each of
+	// the two outputs with tokens gets, so BCH is spent too.
 	prevOuts := make(map[wire.OutPoint]*wire.TxOut)
 	for _, out := range []*wire.TxOut{
 		wire.NewTxOut(600, script, fungible(70)),
@@ -778,14 +778,12 @@ func TestCreateUnsignedTokenTx(t *testing.T) {
 			continue
 		}
 		sent = append(sent, out.TokenData.Amount)
-		threshold := txrules.OutputDustThreshold(out,
-			txrules.DefaultRelayFeePerKb)
 		if out.TokenData.CategoryID != category ||
-			out.Value != int64(threshold) {
+			out.Value != int64(txrules.TokenOutputFloor) {
 
 			t.Errorf("output of %d satoshis with %d tokens of %x; want "+
 				"%v", out.Value, out.TokenData.Amount,
-				out.TokenData.CategoryID, threshold)
+				out.TokenData.CategoryID, txrules.TokenOutputFloor)
 		}
 	}
 	sort.Slice(sent, func(i, j int) bool { return sent[i] < sent[j] })
@@ -890,6 +888,81 @@ func TestCreateUnsignedNFTTx(t *testing.T) {
 	}
 	if !gotNFT || !gotChange {
 		t.Errorf("NFT sent %v, 5 tokens returned %v", gotNFT, gotChange)
+	}
+	signAndVerify(t, w, tx.Tx, spentBy(t, tx.Tx, prevOuts))
+}
+
+// TestCreateUnsignedTokenFloor checks the BCH CreateUnsignedTx puts on the
+// outputs with tokens that ask for none, those it sends and the change alike:
+// 1000 satoshis, or the output's dust threshold where that's higher, as for a
+// large NFT commitment, and that an output asking for an amount gets it.
+func TestCreateUnsignedTokenFloor(t *testing.T) {
+	w := newRegtestWallet(t)
+	script := walletScript(t, w)
+	category := testToken.CategoryID
+	bigNFT := wire.TokenData{
+		CategoryID: category,
+		Amount:     40,
+		Commitment: bytes.Repeat([]byte{0x7e}, 128),
+		BitField: wire.HAS_AMOUNT | wire.HAS_NFT |
+			wire.HAS_COMMITMENT_LENGTH,
+	}
+	nftOut := wire.NewTxOut(5000, script, bigNFT)
+	fungibleOut := wire.NewTxOut(5000, script, wire.TokenData{
+		CategoryID: category, Amount: 100, BitField: wire.HAS_AMOUNT})
+	bchOut := wire.NewTxOut(100000, script, wire.TokenData{})
+	nft := addCredit(t, w, nftOut)
+	prevOuts := map[wire.OutPoint]*wire.TxOut{
+		nft:                          nftOut,
+		addCredit(t, w, fungibleOut): fungibleOut,
+		addCredit(t, w, bchOut):      bchOut,
+	}
+
+	// The NFT goes with its 128-byte commitment, whose dust threshold is
+	// above 1000 satoshis; 30 fungible tokens go with none asked, and 20
+	// with 1500 satoshis asked. 90 come back as change.
+	tx, err := w.CreateUnsignedTx(0, []*wire.TxOut{
+		wire.NewTxOut(0, script, wire.TokenData{CategoryID: category}),
+		wire.NewTxOut(0, script, wire.TokenData{CategoryID: category,
+			Amount: 30, BitField: wire.HAS_AMOUNT}),
+		wire.NewTxOut(1500, script, wire.TokenData{CategoryID: category,
+			Amount: 20, BitField: wire.HAS_AMOUNT}),
+	}, []*wire.OutPoint{&nft, nil, nil}, 1, txrules.DefaultRelayFeePerKb)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var withTokens int
+	for i, out := range tx.Tx.TxOut {
+		if out.TokenData.IsEmpty() {
+			continue
+		}
+		withTokens++
+		threshold := txrules.OutputDustThreshold(out,
+			txrules.DefaultRelayFeePerKb)
+		want := int64(txrules.TokenOutputFloor)
+		switch {
+		case out.TokenData.HasNFT():
+			if threshold <= txrules.TokenOutputFloor {
+				t.Fatalf("the NFT's dust threshold %v isn't above the "+
+					"floor", threshold)
+			}
+			want = int64(threshold)
+		case out.TokenData.Amount == 20:
+			want = 1500
+		}
+		if out.Value != want {
+			t.Errorf("output %d, with %d tokens and NFT %v, has %d "+
+				"satoshis; want %d", i, out.TokenData.Amount,
+				out.TokenData.HasNFT(), out.Value, want)
+		}
+	}
+	// The NFT goes without the 40 fungible tokens its output holds, which
+	// count toward the 50 sent with the 100 of the other output, so 90 come
+	// back in one change output.
+	if withTokens != 4 {
+		t.Errorf("%d outputs with tokens; want the NFT, 30, 20 and the "+
+			"change", withTokens)
 	}
 	signAndVerify(t, w, tx.Tx, spentBy(t, tx.Tx, prevOuts))
 }
