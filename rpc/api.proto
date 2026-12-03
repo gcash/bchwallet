@@ -47,6 +47,7 @@ service WalletService {
 	rpc FundTransaction (FundTransactionRequest) returns (FundTransactionResponse);
 	rpc CreateTransaction (CreateTransactionRequest) returns (CreateTransactionResponse);
 	rpc SweepAccount (SweepAccountRequest) returns (SweepAccountResponse);
+	rpc SweepTokens (SweepTokensRequest) returns (SweepTokensResponse);
 	rpc SignTransaction (SignTransactionRequest) returns (SignTransactionResponse);
 	rpc PublishTransaction (PublishTransactionRequest) returns (PublishTransactionResponse);
 	rpc Rescan(RescanRequest) returns (RescanResponse);
@@ -458,6 +459,43 @@ message SweepAccountResponse {
 	uint32 left_count = 5;
 	int64 left_amount = 6;
 	repeated CreatedOutput outputs = 7; // As CreateTransactionResponse's.
+}
+
+message SweepTokensRequest {
+	enum Kind {
+		// Refused, so that a request that leaves the kind out sweeps
+		// nothing rather than all of the fungible amount.
+		KIND_UNSPECIFIED = 0;
+		FUNGIBLE = 1; // All of the category's fungible amount.
+		NFTS = 2; // Its NFTs: those of nfts, or all of them for all_nfts.
+	}
+	message OutPoint {
+		bytes transaction_hash = 1; // In the byte order of the wire, as TokenBalances gives it.
+		uint32 output_index = 2;
+	}
+	uint32 account = 1;
+	string sweep_to_address = 2; // Token-aware.
+	string category = 3; // Hex, in the byte order of transaction IDs.
+	Kind kind = 4;
+	// For NFTS, the outputs holding the NFTs to send, in the order to send
+	// them, unless all_nfts is set.
+	repeated OutPoint nfts = 5;
+	uint32 sat_per_kb_fee = 6;
+	// For NFTS, send all of the category's NFTs, naming none, so that a
+	// client's empty list is never taken for all of them.
+	bool all_nfts = 7;
+}
+message SweepTokensResponse {
+	bytes serialized_transaction = 1;
+	repeated int64 input_values = 2;
+	int64 fee = 3;
+	repeated CreatedOutput outputs = 4; // As CreateTransactionResponse's.
+	// What the transaction sends, and what it leaves, as more than fit in
+	// one standard transaction, which another sweep sends.
+	uint64 sent_fungible = 5;
+	uint32 sent_nfts = 6;
+	uint64 left_fungible = 7;
+	uint32 left_nfts = 8;
 }
 
 message SignTransactionRequest {

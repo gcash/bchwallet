@@ -274,6 +274,7 @@ The service provides the following methods:
 - [`FundTransaction`](#fundtransaction)
 - [`CreateTransaction`](#createtransaction)
 - [`SweepAccount`](#sweepaccount)
+- [`SweepTokens`](#sweeptokens)
 - [`ValidateAddress`](#validateaddress)
 - [`GenerateMnemonicSeed`](#generatemnemonicseed)
 - [`SignTransaction`](#signtransaction)
@@ -1022,6 +1023,97 @@ rather than added.
 **Stability:** Unstable
 
 ___
+
+#### `SweepTokens`
+
+The `SweepTokens` method sends all of a token category the account holds, its
+fungible amount or its NFTs, to a token-aware address, as much as fits in one
+standard transaction.  It is to tokens what `SweepAccount` is to BCH: a client
+sends a token's whole amount without working out which outputs fit.  The
+transaction is built as `CreateTransaction` builds one, so the BCH the token
+outputs hold pays the fee before plain coins, every output with tokens carries
+1000 satoshis or its dust limit where that's higher, and every token not sent
+returns to the wallet as change.
+
+**Request:** `SweepTokensRequest`
+
+- `uint32 account`: The account holding the tokens.
+
+- `string sweep_to_address`: The token-aware address to send them to.
+
+- `string category`: The category, in hex, in the byte order of transaction
+  IDs.
+
+- `Kind kind`: `FUNGIBLE` to send the category's fungible amount, or `NFTS` to
+  send its NFTs.  `KIND_UNSPECIFIED`, a kind left out, is refused, so that a
+  request missing it never sweeps the whole fungible amount.
+
+  For `FUNGIBLE`, the amount comes from the outputs holding only fungible
+  tokens, largest first, and then from those holding them with an NFT, which
+  goes back to the wallet as it is, all in one output.
+
+  For `NFTS`, each NFT goes in an output of its own, and the fungible tokens
+  held with them go back to the wallet.
+
+- `repeated OutPoint nfts`: For `NFTS`, the outpoints of the account's outputs
+  holding the NFTs to send, as `TokenBalances` lists them, in the order to send
+  them.  Empty for `FUNGIBLE`, and when `all_nfts` is set.
+
+  **Nested message:** `OutPoint`
+
+  - `bytes transaction_hash`: In the byte order of the wire, as
+    `TokenBalances` gives it.
+
+  - `uint32 output_index`
+
+- `uint32 sat_per_kb_fee`: The fee to pay in satoshis per kilobyte, at least
+  the minimum relay fee of 1000. 0 pays the minimum relay fee.
+
+- `bool all_nfts`: For `NFTS`, send all of the category's NFTs, in the order
+  `TokenBalances` lists them, with `nfts` empty.  An empty `nfts` alone is
+  refused, so that a client's empty list is never taken for all of them.
+
+Unconfirmed outputs are spent too, as `SweepAccount` spends them.  When the
+outputs holding the tokens don't all fit in one standard transaction (100,000
+bytes), as many as fit are sent, in the order above, and the rest are left for
+another sweep.
+
+**Response:** `SweepTokensResponse`
+
+- `bytes serialized_transaction`: The serialized transaction, unsigned.
+
+- `repeated int64 input_values`: The value (in satoshis) of each input, to sign
+  the transaction with.
+
+- `int64 fee`: The fee the transaction pays.
+
+- `repeated CreatedOutput outputs`: The transaction's outputs, as
+  `CreateTransactionResponse` describes them.
+
+- `uint64 sent_fungible`, `uint32 sent_nfts`: The fungible amount, or the
+  number of NFTs, the transaction sends.
+
+- `uint64 left_fungible`, `uint32 left_nfts`: What it leaves, as more than fit
+  in one transaction, which another sweep sends.  0 when all fit.
+
+**Expected errors:**
+
+- `InvalidArgument`: The address is not valid for the wallet's network or not
+  token-aware, the category is not valid, the kind is unknown or unspecified,
+  an NFT's transaction hash is not 32 bytes, a fungible
+  sweep names NFTs or sets `all_nfts`, a sweep of NFTs names none without
+  `all_nfts` or names some with it, the fee rate is below the minimum relay
+  fee or the fee would be above 0.1 BCH.
+
+- `InvalidArgument`: The account holds none of the category's fungible tokens,
+  or NFTs, to send, or an NFT named is not one of the account's or is named
+  twice, or not even one output holding the tokens fits in a transaction with
+  its fee.
+
+- `Unknown`: The account has too little BCH to pay the outputs' BCH and the
+  fee (insufficient funds).
+
+- `Aborted`: The wallet database is closed.
 
 #### `SignTransaction`
 

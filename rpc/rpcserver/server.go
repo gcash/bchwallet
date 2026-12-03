@@ -878,14 +878,9 @@ func requestTokens(out *pb.CreateTransactionRequest_Output,
 			"output of %d satoshis to %s: out of range", out.Amount,
 			out.Address)
 	}
-	if len(out.Token.Category) != 2*chainhash.HashSize {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"invalid token category %q", out.Token.Category)
-	}
-	category, err := chainhash.NewHashFromStr(out.Token.Category)
+	category, err := parseCategory(out.Token.Category)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument,
-			"invalid token category %q: %v", out.Token.Category, err)
+		return nil, err
 	}
 	if out.Token.Amount > wire.MAX_FT_AMOUNT {
 		return nil, status.Errorf(codes.InvalidArgument,
@@ -959,39 +954,157 @@ func (s *walletServer) CreateTransaction(ctx context.Context, req *pb.CreateTran
 	if err != nil {
 		return nil, translateError(err)
 	}
+	created, err := describeAuthored(authoredTx, s.wallet.Load().ChainParams())
+	if err != nil {
+		return nil, err
+	}
+
+	return &pb.CreateTransactionResponse{
+		SerializedTransaction: created.serialized,
+		InputValues:           created.inputValues,
+		Fee:                   created.fee,
+		Outputs:               created.outputs,
+	}, nil
+}
+
+// authored is a transaction the wallet created, as a response gives it.
+type authored struct {
+	serialized  []byte
+	inputValues []int64
+	fee         int64
+	outputs     []*pb.CreatedOutput
+}
+
+// describeAuthored returns tx serialized, with its input values, its fee, which
+// checkFee is to pass, and its outputs described.
+func describeAuthored(tx *txauthor.AuthoredTx, params *chaincfg.Params) (
+	*authored, error) {
+
 	var serializedTx bytes.Buffer
-	err = authoredTx.Tx.BchEncode(&serializedTx, wire.ProtocolVersion, wire.BaseEncoding)
+	err := tx.Tx.BchEncode(&serializedTx, wire.ProtocolVersion, wire.BaseEncoding)
 	if err != nil {
 		return nil, err
 	}
 
 	var inputValues []int64
 	totalIn := int64(0)
-	for _, val := range authoredTx.PrevInputValues {
+	for _, val := range tx.PrevInputValues {
 		sats := int64(val.ToUnit(bchutil.AmountSatoshi))
 		totalIn += sats
 		inputValues = append(inputValues, sats)
 	}
 	totalOut := int64(0)
-	for _, out := range authoredTx.Tx.TxOut {
+	for _, out := range tx.Tx.TxOut {
 		totalOut += out.Value
 	}
 	if err := checkFee(bchutil.Amount(totalIn - totalOut)); err != nil {
 		return nil, err
 	}
 
-	created, err := createdOutputs(authoredTx.Tx, authoredTx.Change,
-		s.wallet.Load().ChainParams())
+	outputs, err := createdOutputs(tx.Tx, tx.Change, params)
+	if err != nil {
+		return nil, err
+	}
+	return &authored{
+		serialized:  serializedTx.Bytes(),
+		inputValues: inputValues,
+		fee:         totalIn - totalOut,
+		outputs:     outputs,
+	}, nil
+}
+
+func (s *walletServer) SweepTokens(ctx context.Context, req *pb.SweepTokensRequest) (
+	*pb.SweepTokensResponse, error) {
+
+	rate, err := feeRate(req.SatPerKbFee)
+	if err != nil {
+		return nil, err
+	}
+	params := s.wallet.Load().ChainParams()
+	addr, err := decodeAddress(req.SweepToAddress, params)
+	if err != nil {
+		return nil, err
+	}
+	if t, ok := addr.(bchutil.TokenAwareAddress); !ok || !t.IsTokenAware() {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"tokens need a token-aware address, not %s", req.SweepToAddress)
+	}
+	script, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid address %q: %v", req.SweepToAddress, err)
+	}
+	category, err := parseCategory(req.Category)
 	if err != nil {
 		return nil, err
 	}
 
-	return &pb.CreateTransactionResponse{
-		SerializedTransaction: serializedTx.Bytes(),
-		InputValues:           inputValues,
-		Fee:                   totalIn - totalOut,
-		Outputs:               created,
+	var nfts []wire.OutPoint
+	switch req.Kind {
+	case pb.SweepTokensRequest_FUNGIBLE:
+		if len(req.Nfts) > 0 || req.AllNfts {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"a sweep of fungible tokens names no NFTs")
+		}
+	case pb.SweepTokensRequest_NFTS:
+		// All of them are asked for by all_nfts, never by an empty
+		// list, which a client can send by mistake.
+		if req.AllNfts == (len(req.Nfts) > 0) {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"a sweep of NFTs names them or asks for all of them")
+		}
+		for _, op := range req.Nfts {
+			hash, err := chainhash.NewHash(op.TransactionHash)
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument,
+					"invalid NFT transaction hash: %v", err)
+			}
+			nfts = append(nfts, *wire.NewOutPoint(hash, op.OutputIndex))
+		}
+	default:
+		// KIND_UNSPECIFIED among them, as a request that left the kind
+		// out isn't taken for a sweep of the whole fungible amount.
+		return nil, status.Errorf(codes.InvalidArgument,
+			"unknown kind of sweep %v", req.Kind)
+	}
+
+	// As SweepAccount, it spends unconfirmed outputs too, as a send that
+	// had to wait for them would leave the user waiting for no reason.
+	sweep, err := s.wallet.Load().SweepTokens(req.Account, *category, nfts,
+		req.AllNfts, script, 0, rate)
+	if err != nil {
+		return nil, translateError(err)
+	}
+	created, err := describeAuthored(sweep.Tx, params)
+	if err != nil {
+		return nil, err
+	}
+
+	return &pb.SweepTokensResponse{
+		SerializedTransaction: created.serialized,
+		InputValues:           created.inputValues,
+		Fee:                   created.fee,
+		Outputs:               created.outputs,
+		SentFungible:          sweep.SentFungible,
+		SentNfts:              uint32(sweep.SentNFTs),
+		LeftFungible:          sweep.LeftFungible,
+		LeftNfts:              uint32(sweep.LeftNFTs),
 	}, nil
+}
+
+// parseCategory returns the category of tokens in hex, in the byte order of
+// transaction IDs.
+func parseCategory(hex string) (*chainhash.Hash, error) {
+	if len(hex) != 2*chainhash.HashSize {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid token category %q", hex)
+	}
+	category, err := chainhash.NewHashFromStr(hex)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid token category %q: %v", hex, err)
+	}
+	return category, nil
 }
 
 // createdOutputs describes the outputs of tx, which the wallet created, change

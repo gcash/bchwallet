@@ -21,6 +21,8 @@ import (
 	"github.com/gcash/bchwallet/wallet"
 	"github.com/gcash/bchwallet/walletdb"
 	"github.com/gcash/bchwallet/wtxmgr"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // createdWallet returns the server of a regtest wallet that holds outs, paid to
@@ -325,5 +327,195 @@ func TestSweepAccountOutputs(t *testing.T) {
 
 		t.Errorf("sweep outputs %v, want one of %d to %s", resp.Outputs,
 			resp.TotalAmount, to)
+	}
+}
+
+// TestSweepTokens checks that SweepTokens sends a category's fungible amount,
+// or the NFTs named, or all of them when asked, to a token-aware address,
+// describes its outputs, says what it sent and left, and refuses what it can't
+// do, an NFT sweep naming none among it.
+func TestSweepTokens(t *testing.T) {
+	category := chainhash.Hash{0xca, 0x7e}
+	s, _ := createdWallet(t, []*wire.TxOut{
+		wire.NewTxOut(1000, nil, wire.TokenData{CategoryID: category,
+			Amount: 40, BitField: wire.HAS_AMOUNT}),
+		wire.NewTxOut(1000, nil, wire.TokenData{CategoryID: category,
+			Amount: 25, Commitment: []byte{0x01},
+			BitField: wire.HAS_AMOUNT | wire.HAS_NFT |
+				wire.HAS_COMMITMENT_LENGTH}),
+		wire.NewTxOut(1000000, nil, wire.TokenData{}),
+	})
+	ctx := context.Background()
+	to := strangerAddress(t, true)
+
+	// The NFT's outpoint, as the client finds it.
+	bals, err := s.TokenBalances(ctx, &pb.TokenBalancesRequest{})
+	if err != nil || len(bals.Balances) != 1 || len(bals.Balances[0].Nfts) != 1 {
+		t.Fatalf("balances %v, %v", bals, err)
+	}
+	nft := bals.Balances[0].Nfts[0]
+
+	resp, err := s.SweepTokens(ctx, &pb.SweepTokensRequest{
+		SweepToAddress: to,
+		Category:       category.String(),
+		Kind:           pb.SweepTokensRequest_FUNGIBLE,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCreatedOutputs(t, resp.SerializedTransaction, resp.Outputs)
+	if resp.SentFungible != 65 || resp.LeftFungible != 0 ||
+		resp.SentNfts != 0 || resp.LeftNfts != 0 {
+
+		t.Errorf("fungible sweep sent %d, left %d; want 65 sent",
+			resp.SentFungible, resp.LeftFungible)
+	}
+	var paid []*pb.CreatedOutput
+	for _, c := range resp.Outputs {
+		if c.Address == to {
+			paid = append(paid, c)
+		}
+	}
+	if len(paid) != 1 || paid[0].Change || paid[0].Token.Amount != 65 ||
+		paid[0].Token.HasNft {
+
+		t.Errorf("fungible sweep paid %v", paid)
+	}
+
+	resp, err = s.SweepTokens(ctx, &pb.SweepTokensRequest{
+		SweepToAddress: to,
+		Category:       category.String(),
+		Kind:           pb.SweepTokensRequest_NFTS,
+		Nfts: []*pb.SweepTokensRequest_OutPoint{{
+			TransactionHash: nft.TransactionHash,
+			OutputIndex:     nft.OutputIndex,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCreatedOutputs(t, resp.SerializedTransaction, resp.Outputs)
+	paid = paid[:0]
+	var fungibleBack uint64
+	for _, c := range resp.Outputs {
+		switch {
+		case c.Address == to:
+			paid = append(paid, c)
+		case c.Token != nil:
+			fungibleBack += c.Token.Amount
+		}
+	}
+	if resp.SentNfts != 1 || len(paid) != 1 || !paid[0].Token.HasNft ||
+		paid[0].Token.Amount != 0 || fungibleBack != 25 {
+
+		t.Errorf("NFT sweep sent %d, paid %v, %d fungible back",
+			resp.SentNfts, paid, fungibleBack)
+	}
+
+	resp, err = s.SweepTokens(ctx, &pb.SweepTokensRequest{
+		SweepToAddress: to,
+		Category:       category.String(),
+		Kind:           pb.SweepTokensRequest_NFTS,
+		AllNfts:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.SentNfts != 1 || resp.LeftNfts != 0 {
+		t.Errorf("sweep of all NFTs sent %d, left %d; want the one sent",
+			resp.SentNfts, resp.LeftNfts)
+	}
+
+	refused := []struct {
+		name string
+		req  *pb.SweepTokensRequest
+	}{
+		{"an address that isn't token-aware", &pb.SweepTokensRequest{
+			SweepToAddress: strangerAddress(t, false),
+			Category:       category.String(),
+			Kind:           pb.SweepTokensRequest_FUNGIBLE}},
+		{"an invalid category", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: "ca7e",
+			Kind: pb.SweepTokensRequest_FUNGIBLE}},
+		{"a kind left out", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String()}},
+		{"a fungible sweep naming NFTs", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String(),
+			Kind: pb.SweepTokensRequest_FUNGIBLE,
+			Nfts: []*pb.SweepTokensRequest_OutPoint{{
+				TransactionHash: nft.TransactionHash,
+				OutputIndex:     nft.OutputIndex}}}},
+		{"a fungible sweep asking for all NFTs", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String(),
+			Kind: pb.SweepTokensRequest_FUNGIBLE, AllNfts: true}},
+		{"an NFT's hash of the wrong length", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String(),
+			Kind: pb.SweepTokensRequest_NFTS,
+			Nfts: []*pb.SweepTokensRequest_OutPoint{{
+				TransactionHash: nft.TransactionHash[:31],
+				OutputIndex:     nft.OutputIndex}}}},
+		{"an NFT sweep naming none", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String(),
+			Kind: pb.SweepTokensRequest_NFTS}},
+		{"an NFT sweep naming some and asking for all",
+			&pb.SweepTokensRequest{
+				SweepToAddress: to, Category: category.String(),
+				Kind: pb.SweepTokensRequest_NFTS, AllNfts: true,
+				Nfts: []*pb.SweepTokensRequest_OutPoint{{
+					TransactionHash: nft.TransactionHash,
+					OutputIndex:     nft.OutputIndex}}}},
+		{"an unknown kind", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: category.String(), Kind: 7}},
+		{"a category it doesn't hold", &pb.SweepTokensRequest{
+			SweepToAddress: to, Category: chainhash.Hash{2}.String(),
+			Kind: pb.SweepTokensRequest_FUNGIBLE}},
+	}
+	for _, test := range refused {
+		_, err := s.SweepTokens(ctx, test.req)
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: got %v, want InvalidArgument", test.name, err)
+		}
+	}
+}
+
+// TestSweepTokensUnmined checks that SweepTokens sends tokens that came in a
+// transaction not yet mined, as it spends with no confirmations, so that
+// tokens just received can be sent on.
+func TestSweepTokensUnmined(t *testing.T) {
+	category := chainhash.Hash{0xca, 0x7e}
+	s, script := createdWallet(t, []*wire.TxOut{
+		wire.NewTxOut(1000000, nil, wire.TokenData{}),
+	})
+	w := s.wallet.Load()
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{0x77}}, nil))
+	tx.AddTxOut(wire.NewTxOut(1000, script, wire.TokenData{CategoryID: category,
+		Amount: 30, BitField: wire.HAS_AMOUNT}))
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = walletdb.Update(w.Database(), func(dbtx walletdb.ReadWriteTx) error {
+		ns := dbtx.ReadWriteBucket(txmgrNamespace)
+		if err := w.TxStore.InsertTx(ns, rec, nil); err != nil {
+			return err
+		}
+		return w.TxStore.AddCredit(ns, rec, nil, 0, false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := s.SweepTokens(context.Background(), &pb.SweepTokensRequest{
+		SweepToAddress: strangerAddress(t, true),
+		Category:       category.String(),
+		Kind:           pb.SweepTokensRequest_FUNGIBLE,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.SentFungible != 30 || resp.LeftFungible != 0 {
+		t.Errorf("sent %d, left %d; want the 30 not mined sent",
+			resp.SentFungible, resp.LeftFungible)
 	}
 }
