@@ -1340,3 +1340,105 @@ func TestReorgTold(t *testing.T) {
 		}
 	}
 }
+
+// TestReorgRollsBackEachBlock checks that a reorg of several blocks takes the wallet
+// back through each of them, so that a payment in the lowest is unconfirmed until the
+// new chain has it, and counts once when it does.  Every other block was passed over,
+// as the wallet kept no hash for the one below each it rolled back, so that payment
+// stayed confirmed after a reorg of an even number of blocks.
+func TestReorgRollsBackEachBlock(t *testing.T) {
+	for _, blocks := range []int32{1, 2, 3, 4} {
+		t.Run(fmt.Sprintf("%d blocks", blocks), func(t *testing.T) {
+			testReorgRollsBack(t, blocks)
+		})
+	}
+}
+
+// testReorgRollsBack has a reorg replace the blocks from height 11 on, the first of
+// which has a payment.
+func testReorgRollsBack(t *testing.T, blocks int32) {
+	block := func(branch byte, height int32) wtxmgr.BlockMeta {
+		return wtxmgr.BlockMeta{Block: wtxmgr.Block{
+			Hash: chainhash.Hash{branch, byte(height)}, Height: height,
+		}, Time: time.Unix(1700000000, 0)}
+	}
+	w := newRegtestWallet(t)
+	w.SetChainSynced(true)
+	setSyncedTo(t, w, 10)
+	update := func(f func(walletdb.ReadWriteTx) error) {
+		t.Helper()
+		if err := walletdb.Update(w.db, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payment := txRecord(t, spendTx([]wire.OutPoint{{Hash: chainhash.Hash{9}}},
+		&wire.TxOut{Value: 5000, PkScript: walletScript(t, w)}))
+	connect := func(b wtxmgr.BlockMeta, recs ...*wtxmgr.TxRecord) {
+		t.Helper()
+		update(func(tx walletdb.ReadWriteTx) error {
+			if err := w.connectBlock(tx, b); err != nil {
+				return err
+			}
+			return w.addBlockTxs(tx, recs, &b)
+		})
+	}
+	check := func(when string, height int32, confirmed bchutil.Amount) {
+		t.Helper()
+		err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(wtxmgrNamespaceKey)
+			details, err := w.TxStore.TxDetails(ns, &payment.Hash)
+			if err != nil {
+				return err
+			}
+			if details.Block.Height != height {
+				t.Errorf("%s: the payment is at height %d, want %d",
+					when, details.Block.Height, height)
+			}
+			credits, err := w.TxStore.UnspentOutputs(ns)
+			if err != nil {
+				return err
+			}
+			var balance bchutil.Amount
+			for _, credit := range credits {
+				if credit.Height != -1 {
+					balance += credit.Amount
+				}
+			}
+			if balance != confirmed {
+				t.Errorf("%s: confirmed balance %d, want %d", when,
+					int64(balance), int64(confirmed))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	connect(block(1, 11), payment)
+	for height := int32(12); height <= 10+blocks; height++ {
+		connect(block(1, height))
+	}
+	check("before the reorg", 11, 5000)
+
+	for height := 10 + blocks; height >= 11; height-- {
+		b := block(1, height)
+		update(func(tx walletdb.ReadWriteTx) error {
+			return w.disconnectBlock(tx, b)
+		})
+		synced := w.Manager.SyncedTo()
+		if synced.Height != height-1 || (height > 11 && synced.Hash != block(1, height-1).Hash) {
+			t.Errorf("synced to %v at %d without block %d", synced.Hash,
+				synced.Height, height)
+		}
+		detached := w.NtfnServer.currentTxNtfn.DetachedBlocks
+		if got := *detached[len(detached)-1]; got != b.Hash {
+			t.Errorf("told of block %v detached, want %v", got, b.Hash)
+		}
+	}
+	check("after the reorg", -1, 0)
+
+	connect(block(2, 11))
+	connect(block(2, 12), payment)
+	check("mined again", 12, 5000)
+}

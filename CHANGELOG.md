@@ -35,6 +35,7 @@ This release keeps the wallet from spending an output again that a transaction i
 - `TokenMetadata` says how many NFT types a token has, `nft_type_count`, also when `include_nft_types` is set and the types are missing for a moment, as when the wallet reads them again after their file was evicted, so that a client can tell that from a token with none.
 - Coinbase outputs mature by the time their blocks should take, 100 blocks of 10 minutes or 1000 of the 1-minute blocks of the 2027 upgrade. After 100 of those, the wallet would show them as spendable, and make transactions that the network rejects.
 - `TransactionNotifications` tells of a reorg as soon as the wallet has the new chain, also when that has as many blocks as the old one or fewer. It waited for a later block to make it longer.
+- A reorg of two blocks or more takes the wallet back through each of them. It passed over every other one, so after a reorg of an even number of blocks, the transactions in the lowest stayed confirmed in a block that had left the chain. The blocks that `TransactionNotifications` tells of as detached are also the ones that were, rather than the one before each.
 
 ### SPV
 
