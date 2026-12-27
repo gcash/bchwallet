@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/wire"
@@ -44,6 +45,12 @@ var (
 		Time:  time.Unix(1389114091, 0),
 	}
 )
+
+// legacyTicks returns the schedule for the block after height on a chain that only has
+// 10-minute blocks.
+func legacyTicks(height int32) blockchain.TickSchedule {
+	return blockchain.NewTickSchedule(height+1, 0, false)
+}
 
 func testDB() (walletdb.DB, func(), error) {
 	tmpDir, err := os.MkdirTemp("", "wtxmgr_test")
@@ -501,14 +508,14 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 				t.Fatalf("%s: got error: %v", test.name, err)
 			}
 			s = tmpStore
-			bal, err := s.Balance(ns, 1, TstRecvCurrentHeight)
+			bal, err := s.Balance(ns, 1, legacyTicks(TstRecvCurrentHeight))
 			if err != nil {
 				t.Fatalf("%s: Confirmed Balance failed: %v", test.name, err)
 			}
 			if bal != test.bal {
 				t.Fatalf("%s: balance mismatch: expected: %d, got: %d", test.name, test.bal, bal)
 			}
-			unc, err := s.Balance(ns, 0, TstRecvCurrentHeight)
+			unc, err := s.Balance(ns, 0, legacyTicks(TstRecvCurrentHeight))
 			if err != nil {
 				t.Fatalf("%s: Unconfirmed Balance failed: %v", test.name, err)
 			}
@@ -601,7 +608,7 @@ func TestFindingSpentCredits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bal, err := s.Balance(ns, 1, TstSignedTxBlockDetails.Height)
+	bal, err := s.Balance(ns, 1, legacyTicks(TstSignedTxBlockDetails.Height))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +791,7 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -865,7 +872,7 @@ func TestCoinbases(t *testing.T) {
 	}
 	balTestsBeforeMaturity := balTests
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -948,7 +955,7 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -981,7 +988,7 @@ func TestCoinbases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -1001,7 +1008,7 @@ func TestCoinbases(t *testing.T) {
 	}
 	balTests = balTestsBeforeMaturity
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -1047,7 +1054,7 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -1222,7 +1229,7 @@ func TestMoveMultipleToSameBlock(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.Balance(ns, tst.minConf, legacyTicks(tst.height))
 		if err != nil {
 			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
 		}
@@ -1367,7 +1374,7 @@ func TestRemoveUnminedTx(t *testing.T) {
 		commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
 			t.Helper()
 
-			b, err := store.Balance(ns, minConfs, maturityHeight)
+			b, err := store.Balance(ns, minConfs, legacyTicks(maturityHeight))
 			if err != nil {
 				t.Fatalf("unable to retrieve balance: %v", err)
 			}
@@ -2370,5 +2377,78 @@ func TestOutputsToWatch(t *testing.T) {
 	wantUnspent := []wire.OutPoint{{Hash: fundHash, Index: 2}}
 	if got := outpoints(unspent); !sameSet(got, wantUnspent...) {
 		t.Errorf("unspent outputs %v, want %v", got, wantUnspent)
+	}
+}
+
+// TestCoinbaseMature checks that a coinbase output matures after 100 blocks of 10
+// minutes or 1000 of 1 minute, and what makes up as much time of both when they
+// activate in between, in CoinbaseMature and in the balance.
+func TestCoinbaseMature(t *testing.T) {
+	t.Parallel()
+
+	store, db, teardown, err := testStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer teardown()
+
+	const mined, value = 5000, 1e8
+	block := &BlockMeta{Block: Block{Height: mined}, Time: time.Now()}
+	rec, err := NewTxRecordFromMsgTx(newCoinBase(value), block.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
+		if err := store.InsertTx(ns, rec, block); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AddCredit(ns, rec, block, 0, false); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, test := range []struct {
+		name       string
+		activation int32
+		active     bool
+
+		// spend is the first height the output can be spent at.
+		spend int32
+	}{
+		{"10-minute blocks", 0, false, mined + 100},
+		{"activation as it matures", mined + 100, true, mined + 100},
+		{"activation in between", mined + 40, true, mined + 40 + 600},
+		{"mined in the activation block", mined, true, mined + 1000},
+		{"1-minute blocks", mined - 2000, true, mined + 1000},
+	} {
+		for _, next := range []int32{mined + 1, test.spend - 1, test.spend, test.spend + 5000} {
+			ticks := blockchain.NewTickSchedule(next, test.activation,
+				test.active && next > test.activation)
+			want := next >= test.spend
+			if got := CoinbaseMature(ticks, mined, store.chainParams); got != want {
+				t.Errorf("%s: mature in block %d: %v", test.name, next, got)
+			}
+			var wantBalance bchutil.Amount
+			if want {
+				wantBalance = value
+			}
+			commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
+				bal, err := store.Balance(ns, 1, ticks)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bal != wantBalance {
+					t.Errorf("%s: balance %v in block %d, want %v",
+						test.name, bal, next, wantBalance)
+				}
+			})
+		}
+	}
+
+	// Not mined, and mined in the next block.
+	for _, height := range []int32{-1, 7000} {
+		if CoinbaseMature(legacyTicks(6999), height, store.chainParams) {
+			t.Errorf("mature at height %d", height)
+		}
 	}
 }

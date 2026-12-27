@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -43,7 +44,11 @@ func newRegtestWallet(t *testing.T) *Wallet {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loader := NewLoader(&chaincfg.RegressionNetParams, t.TempDir(), true, 250)
+	// The blocks of the tests have the time they run at, so 1-minute blocks are
+	// kept off.
+	params := chaincfg.RegressionNetParams
+	params.Upgrade2027ActivationTime = math.MaxUint64
+	loader := NewLoader(&params, t.TempDir(), true, 250)
 	w, err := loader.CreateNewWallet([]byte("hello"), []byte("world"), seed,
 		time.Now())
 	if err != nil {

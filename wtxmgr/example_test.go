@@ -61,17 +61,17 @@ func ExampleStore_Balance() {
 		}
 		defer func() { _ = dbtx.Rollback() }()
 		ns := dbtx.ReadBucket(namespaceKey)
-		zeroConfBal, err := s.Balance(ns, 0, syncHeight)
+		zeroConfBal, err := s.Balance(ns, 0, legacyTicks(syncHeight))
 		if err != nil {
 			fmt.Println(err)
 			return
 		}
-		oneConfBal, err := s.Balance(ns, 1, syncHeight)
+		oneConfBal, err := s.Balance(ns, 1, legacyTicks(syncHeight))
 		if err != nil {
 			fmt.Println(err)
 			return
 		}
-		sixConfBal, err := s.Balance(ns, 6, syncHeight)
+		sixConfBal, err := s.Balance(ns, 6, legacyTicks(syncHeight))
 		if err != nil {
 			fmt.Println(err)
 			return
@@ -232,7 +232,7 @@ func Example_basicUsage() {
 	}
 
 	// Print the one confirmation balance.
-	bal, err := s.Balance(b, 1, 100)
+	bal, err := s.Balance(b, 1, legacyTicks(100))
 	if err != nil {
 		fmt.Println(err)
 		return

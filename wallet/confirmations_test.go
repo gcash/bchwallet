@@ -1,11 +1,15 @@
 package wallet
 
 import (
+	"encoding/binary"
+	"errors"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/wire"
+	"github.com/gcash/bchwallet/waddrmgr"
 	"github.com/gcash/bchwallet/wallet/txrules"
 	"github.com/gcash/bchwallet/wtxmgr"
 )
@@ -59,5 +63,127 @@ func TestConfirmationsFromTip(t *testing.T) {
 	}, nil, 1, txrules.DefaultRelayFeePerKb)
 	if err != nil {
 		t.Errorf("CreateUnsignedTx: %v", err)
+	}
+}
+
+// tickChainClient is a chain backend with a block a minute, whose 1-minute blocks
+// activated at the block at height activation, or that can't tell when they did.
+type tickChainClient struct {
+	mockChainClient
+	height, activation int32
+	err                error
+}
+
+const tickActivationTime = 1810382400
+
+func (c *tickChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	hash := tickHash(c.height)
+	return &hash, c.height, nil
+}
+
+func (c *tickChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	hash := tickHash(int32(height))
+	return &hash, c.err
+}
+
+func (c *tickChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	height := int32(binary.LittleEndian.Uint32(hash[:]))
+	// A block's median time past is the time of the one 5 blocks before it.
+	since := time.Duration(height-(c.activation-5)) * time.Minute
+	return &wire.BlockHeader{
+		PrevBlock: tickHash(height - 1),
+		Timestamp: time.Unix(tickActivationTime, 0).Add(since),
+	}, nil
+}
+
+// tickHash returns the hash of tickChainClient's block at height.
+func tickHash(height int32) chainhash.Hash {
+	var hash chainhash.Hash
+	binary.LittleEndian.PutUint32(hash[:], uint32(height))
+	hash[31] = 1
+	return hash
+}
+
+// TestCoinbaseMaturity1MinuteBlocks checks that the wallet doesn't offer or spend a
+// coinbase output until it has matured by the 1-minute blocks of the 2027 upgrade,
+// which takes more than 100 confirmations, and that it takes every block for one
+// while the chain backend can't tell when they activated.
+func TestCoinbaseMaturity1MinuteBlocks(t *testing.T) {
+	w := newRegtestWallet(t)
+	params := *w.chainParams
+	params.Upgrade2027ActivationTime = tickActivationTime
+	w.chainParams = &params
+	script := walletScript(t, w)
+
+	// 40 blocks of 10 minutes and 600 of 1 minute make up the 100 blocks of 10
+	// minutes that it needs in the block that spends it.
+	const mined, activation = 100, 140
+	addCoinbase(t, w, script, 70000, mined)
+
+	for _, test := range []struct {
+		name   string
+		tip    int32
+		err    error
+		mature bool
+	}{
+		{"100 confirmations", mined + 99, nil, false},
+		{"a block early", activation + 600 - 2, nil, false},
+		{"matured", activation + 600 - 1, nil, true},
+		{"matured, no answer", activation + 600 - 1, errors.New("no answer"), false},
+		{"a block early, no answer", mined + 1000 - 2, errors.New("no answer"), false},
+		{"1000 blocks, no answer", mined + 1000 - 1, errors.New("no answer"), true},
+	} {
+		w.chainClient = &tickChainClient{height: test.tip, activation: activation, err: test.err}
+
+		bals, err := w.CalculateAccountBalances(0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mature := bals.Spendable == 70000 && bals.ImmatureReward == 0; mature != test.mature {
+			t.Errorf("%s: spendable %d, immature %d", test.name,
+				int64(bals.Spendable), int64(bals.ImmatureReward))
+		}
+		balance, err := w.CalculateBalance(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accounts, err := w.AccountBalances(waddrmgr.KeyScopeBIP0044, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (balance == 70000) != test.mature || accounts[0].AccountBalance != balance {
+			t.Errorf("%s: balance %d, of the account %d", test.name,
+				int64(balance), int64(accounts[0].AccountBalance))
+		}
+		outputs, err := w.UnspentOutputs(OutputSelectionPolicy{RequiredConfirmations: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unspent, err := w.ListUnspent(1, math.MaxInt32, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(outputs) == 1) != test.mature || len(unspent) != len(outputs) {
+			t.Errorf("%s: %d unspent outputs, %d listed", test.name,
+				len(outputs), len(unspent))
+		}
+		_, err = w.CreateUnsignedTx(0, []*wire.TxOut{
+			wire.NewTxOut(50000, script, wire.TokenData{}),
+		}, nil, 1, txrules.DefaultRelayFeePerKb)
+		if (err == nil) != test.mature {
+			t.Errorf("%s: CreateUnsignedTx: %v", test.name, err)
+		}
+		txs, err := w.ListAllTransactions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		category := CreditImmature
+		if test.mature {
+			category = CreditGenerate
+		}
+		if len(txs) != 1 || txs[0].Category != category.String() ||
+			txs[0].Confirmations != int64(test.tip-mined+1) {
+			t.Errorf("%s: listed %+v", test.name, txs)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package rpcserver
 import (
 	"bytes"
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -35,8 +36,11 @@ func TestSweepSkipsImmatureCoinbase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := &chaincfg.RegressionNetParams
-	loader := wallet.NewLoader(params, t.TempDir(), true, 250)
+	// The wallet is synced to the time the test runs at, so 1-minute blocks are
+	// kept off.
+	params := chaincfg.RegressionNetParams
+	params.Upgrade2027ActivationTime = math.MaxUint64
+	loader := wallet.NewLoader(&params, t.TempDir(), true, 250)
 	w, err := loader.CreateNewWallet([]byte("public"), []byte("private"),
 		seed, time.Now())
 	if err != nil {

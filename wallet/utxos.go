@@ -10,6 +10,7 @@ import (
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchwallet/waddrmgr"
 	"github.com/gcash/bchwallet/walletdb"
+	"github.com/gcash/bchwallet/wtxmgr"
 )
 
 // OutputSelectionPolicy describes the rules for selecting an output from the
@@ -38,6 +39,7 @@ func (p *OutputSelectionPolicy) meetsRequiredConfs(txHeight, curHeight int32) bo
 func (w *Wallet) UnspentOutputs(policy OutputSelectionPolicy) ([]*TransactionOutput, error) {
 	var outputResults []*TransactionOutput
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -64,8 +66,7 @@ func (w *Wallet) UnspentOutputs(policy OutputSelectionPolicy) ([]*TransactionOut
 			// Ignore coinbase outputs that haven't matured unless
 			// asked for.
 			if output.FromCoinBase && !policy.IncludeImmatureCoinbases &&
-				!confirmed(int32(w.chainParams.CoinbaseMaturity),
-					output.Height, tip.Height) {
+				!wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
 
 				continue
 			}

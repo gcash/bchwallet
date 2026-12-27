@@ -182,10 +182,11 @@ func (w *Wallet) categoryCredits(account uint32, category chainhash.Hash,
 	minconf int32) ([]wtxmgr.Credit, error) {
 
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	var credits []wtxmgr.Credit
 	err := walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		eligible, err := w.findEligibleTokenOutputs(dbtx, account,
-			minconf, &tip)
+			minconf, ticks)
 		if err != nil {
 			return err
 		}

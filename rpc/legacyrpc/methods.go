@@ -885,7 +885,7 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		ret.Fee = feeF64
 	}
 
-	credCat := wallet.RecvCategory(details, tip.Height, w.ChainParams()).String()
+	credCat := wallet.RecvCategory(details, w.TickSchedule(&tip), w.ChainParams()).String()
 	for _, cred := range details.Credits {
 		// Change is ignored.
 		if cred.Change {
@@ -1231,7 +1231,7 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCCl
 		start = int32(block.Height) + 1
 	}
 
-	txInfoList, err := w.ListSinceBlock(start, -1, tip.Height)
+	txInfoList, err := w.ListSinceBlock(start, -1, w.TickSchedule(&tip))
 	if err != nil {
 		return nil, err
 	}

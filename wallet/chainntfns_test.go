@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/txscript"
@@ -426,7 +427,8 @@ func TestAddBlockTxsSpendBeforeParent(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				balance, err = w.TxStore.Balance(ns, 1, block.Height)
+				balance, err = w.TxStore.Balance(ns, 1,
+					blockchain.NewTickSchedule(block.Height+1, 0, false))
 				return err
 			})
 			if err != nil {

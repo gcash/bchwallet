@@ -827,14 +827,29 @@ func (s *Store) outputs(ns walletdb.ReadBucket, spentUnmined bool) ([]Credit, er
 	return unspent, nil
 }
 
+// CoinbaseMature returns whether a coinbase output mined at height, or -1 if it
+// isn't mined, can be spent in the block that ticks was made for.  It needs the
+// coinbase maturity in 10-minute blocks, which is ten times as many of the 1-minute
+// blocks of the 2027 upgrade, CHIP-2025-03.
+func CoinbaseMature(ticks blockchain.TickSchedule, height int32, params *chaincfg.Params) bool {
+	if height < 0 || height >= ticks.NextHeight() {
+		return false
+	}
+	return ticks.NextBlockTicks()-ticks.HeightToTicks(height) >=
+		int64(params.CoinbaseMaturity)*blockchain.LegacyBlockInterval
+}
+
 // Balance returns the spendable wallet balance (total value of all unspent
 // transaction outputs) given a minimum of minConf confirmations, calculated
-// at a current chain height of curHeight.  Coinbase outputs are only included
-// in the balance if maturity has been reached.
+// at the chain height before the block that ticks was made for.  Coinbase outputs
+// are only included in the balance if maturity has been reached.
 //
-// Balance may return unexpected results if syncHeight is lower than the block
+// Balance may return unexpected results if that height is lower than the block
 // height of the most recent mined transaction in the store.
-func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32) (bchutil.Amount, error) {
+func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32,
+	ticks blockchain.TickSchedule) (bchutil.Amount, error) {
+
+	syncHeight := ticks.NextHeight() - 1
 	bal, err := fetchMinedBalance(ns)
 	if err != nil {
 		return 0, err
@@ -873,17 +888,14 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 
 	// Decrement the balance for any unspent credit with less than
 	// minConf confirmations and any (unspent) immature coinbase credit.
-	coinbaseMaturity := int32(s.chainParams.CoinbaseMaturity)
-	stopConf := minConf
-	if coinbaseMaturity > stopConf {
-		stopConf = coinbaseMaturity
-	}
-	lastHeight := syncHeight - stopConf
 	blockIt := makeReadReverseBlockIterator(ns)
 	for blockIt.prev() {
 		block := &blockIt.elem
 
-		if block.Height < lastHeight {
+		// Every block before one that's deep enough for both is too.
+		mature := CoinbaseMature(ticks, block.Height, s.chainParams)
+		confs := syncHeight - block.Height + 1
+		if mature && confs >= minConf {
 			break
 		}
 
@@ -914,9 +926,9 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 				if spent {
 					continue
 				}
-				confs := syncHeight - block.Height + 1
-				if confs < minConf || (blockchain.IsCoinBaseTx(&rec.MsgTx) &&
-					confs < coinbaseMaturity) {
+				if confs < minConf || (!mature &&
+					blockchain.IsCoinBaseTx(&rec.MsgTx)) {
+
 					bal -= amt
 				}
 			}

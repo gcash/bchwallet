@@ -98,6 +98,9 @@ type Wallet struct {
 	chainClientSynced  bool
 	chainClientSyncMtx sync.Mutex
 
+	// tickSchedules keeps the activation block of 1-minute blocks.
+	tickSchedules chain.TickSchedules
+
 	lockedOutpoints map[wire.OutPoint]struct{}
 
 	recoveryWindow uint32
@@ -326,6 +329,24 @@ func (w *Wallet) ChainTip() waddrmgr.BlockStamp {
 		Hash:      *hash,
 		Timestamp: header.Timestamp,
 	}
+}
+
+// TickSchedule returns the target intervals of the chain's blocks for the block
+// after tip, which ChainTip gave, as a coinbase output matures by them.  While the
+// chain backend can't tell when 1-minute blocks activated, every block counts as one
+// once they can be active, so that no output is taken to be mature too early.  It can
+// ask the chain backend, so callers call it before they open a database transaction.
+func (w *Wallet) TickSchedule(tip *waddrmgr.BlockStamp) blockchain.TickSchedule {
+	activationTime := w.chainParams.Upgrade2027ActivationTime
+	if chainClient := w.ChainClient(); chainClient != nil {
+		ticks, err := w.tickSchedules.After(chainClient, tip, activationTime)
+		if err == nil {
+			return ticks
+		}
+		log.Warnf("Unable to tell when 1-minute blocks activated: %v", err)
+	}
+	active := blockchain.Upgrade2027Active(tip.Timestamp.Unix(), activationTime)
+	return blockchain.NewTickSchedule(tip.Height+1, 0, active)
 }
 
 // quitChan atomically reads the quit channel.
@@ -1779,6 +1800,7 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []bchutil.Address, err 
 func (w *Wallet) CalculateBalance(confirms int32) (bchutil.Amount, error) {
 	var balance bchutil.Amount
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 		unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
@@ -1790,8 +1812,7 @@ func (w *Wallet) CalculateBalance(confirms int32) (bchutil.Amount, error) {
 			if output.HasTokens() || !confirmed(confirms, output.Height, tip.Height) {
 				continue
 			}
-			if output.FromCoinBase && !confirmed(int32(w.chainParams.CoinbaseMaturity),
-				output.Height, tip.Height) {
+			if output.FromCoinBase && !wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
 				continue
 			}
 			balance += output.Amount
@@ -1823,6 +1844,7 @@ type Balances struct {
 func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balances, error) {
 	var bals Balances
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -1845,8 +1867,7 @@ func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balan
 			}
 
 			bals.Total += output.Amount
-			if output.FromCoinBase && !confirmed(int32(w.chainParams.CoinbaseMaturity),
-				output.Height, tip.Height) {
+			if output.FromCoinBase && !wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
 				bals.ImmatureReward += output.Amount
 				continue
 			}
@@ -2275,15 +2296,14 @@ func (c CreditCategory) String() string {
 }
 
 // RecvCategory returns the category of received credit outputs from a
-// transaction record.  The passed block chain height is used to distinguish
-// immature from mature coinbase outputs.
+// transaction record.  The passed schedule, for the block after the chain's tip, is
+// used to distinguish immature from mature coinbase outputs.
 //
 // TODO: This is intended for use by the RPC server and should be moved out of
 // this package at a later time.
-func RecvCategory(details *wtxmgr.TxDetails, syncHeight int32, net *chaincfg.Params) CreditCategory {
+func RecvCategory(details *wtxmgr.TxDetails, ticks blockchain.TickSchedule, net *chaincfg.Params) CreditCategory {
 	if blockchain.IsCoinBaseTx(&details.MsgTx) {
-		if confirmed(int32(net.CoinbaseMaturity), details.Block.Height,
-			syncHeight) {
+		if wtxmgr.CoinbaseMature(ticks, details.Block.Height, net) {
 			return CreditGenerate
 		}
 		return CreditImmature
@@ -2296,7 +2316,7 @@ func RecvCategory(details *wtxmgr.TxDetails, syncHeight int32, net *chaincfg.Par
 //
 // TODO: This should be moved to the legacyrpc package.
 func listTransactions(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *waddrmgr.Manager,
-	syncHeight int32, net *chaincfg.Params) []btcjson.ListTransactionsResult {
+	ticks blockchain.TickSchedule, net *chaincfg.Params) []btcjson.ListTransactionsResult {
 
 	addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 
@@ -2308,14 +2328,14 @@ func listTransactions(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *wa
 	if details.Block.Height != -1 {
 		blockHashStr = details.Block.Hash.String()
 		blockTime = details.Block.Time.Unix()
-		confirmations = int64(confirms(details.Block.Height, syncHeight))
+		confirmations = int64(confirms(details.Block.Height, ticks.NextHeight()-1))
 	}
 
 	results := []btcjson.ListTransactionsResult{}
 	txHashStr := details.Hash.String()
 	received := details.Received.Unix()
 	generated := blockchain.IsCoinBaseTx(&details.MsgTx)
-	recvCat := RecvCategory(details, syncHeight, net).String()
+	recvCat := RecvCategory(details, ticks, net).String()
 
 	send := len(details.Debits) != 0
 
@@ -2422,8 +2442,9 @@ outputs:
 
 // ListSinceBlock returns a slice of objects with details about transactions
 // since the given block. If the block is -1 then all transactions are included.
+// Confirmations are counted to the block before the one ticks was made for.
 // This is intended to be used for listsinceblock RPC replies.
-func (w *Wallet) ListSinceBlock(start, end, syncHeight int32) ([]btcjson.ListTransactionsResult, error) {
+func (w *Wallet) ListSinceBlock(start, end int32, ticks blockchain.TickSchedule) ([]btcjson.ListTransactionsResult, error) {
 	txList := []btcjson.ListTransactionsResult{}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -2431,7 +2452,7 @@ func (w *Wallet) ListSinceBlock(start, end, syncHeight int32) ([]btcjson.ListTra
 		rangeFn := func(details []wtxmgr.TxDetails) (bool, error) {
 			for _, detail := range details {
 				jsonResults := listTransactions(tx, &detail,
-					w.Manager, syncHeight, w.chainParams)
+					w.Manager, ticks, w.chainParams)
 				txList = append(txList, jsonResults...)
 			}
 			return false, nil
@@ -2449,6 +2470,7 @@ func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsRe
 	txList := []btcjson.ListTransactionsResult{}
 
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
@@ -2474,7 +2496,7 @@ func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsRe
 				}
 
 				jsonResults := listTransactions(tx, &details[i],
-					w.Manager, tip.Height, w.chainParams)
+					w.Manager, ticks, w.chainParams)
 				txList = append(txList, jsonResults...)
 
 				if len(jsonResults) > 0 {
@@ -2498,6 +2520,7 @@ func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsRe
 func (w *Wallet) ListAddressTransactions(pkHashes map[string]struct{}) ([]btcjson.ListTransactionsResult, error) {
 	txList := []btcjson.ListTransactionsResult{}
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
@@ -2523,7 +2546,7 @@ func (w *Wallet) ListAddressTransactions(pkHashes map[string]struct{}) ([]btcjso
 					}
 
 					jsonResults := listTransactions(tx, detail,
-						w.Manager, tip.Height, w.chainParams)
+						w.Manager, ticks, w.chainParams)
 					txList = append(txList, jsonResults...)
 					continue loopDetails
 				}
@@ -2542,6 +2565,7 @@ func (w *Wallet) ListAddressTransactions(pkHashes map[string]struct{}) ([]btcjso
 func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
 	txList := []btcjson.ListTransactionsResult{}
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
@@ -2552,7 +2576,7 @@ func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error)
 			// reverse order they were marked mined.
 			for i := len(details) - 1; i >= 0; i-- {
 				jsonResults := listTransactions(tx, &details[i], w.Manager,
-					tip.Height, w.chainParams)
+					ticks, w.chainParams)
 				txList = append(txList, jsonResults...)
 			}
 			return false, nil
@@ -2831,6 +2855,7 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope,
 
 	var results []AccountBalanceResult
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -2864,8 +2889,7 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope,
 			if output.HasTokens() || !confirmed(requiredConfs, output.Height, tip.Height) {
 				continue
 			}
-			if output.FromCoinBase && !confirmed(int32(w.chainParams.CoinbaseMaturity),
-				output.Height, tip.Height) {
+			if output.FromCoinBase && !wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
 				continue
 			}
 			_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
@@ -2939,6 +2963,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32,
 
 	var results []*btcjson.ListUnspentResult
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -2964,11 +2989,8 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32,
 			}
 
 			// Only mature coinbase outputs are included.
-			if output.FromCoinBase {
-				target := int32(w.ChainParams().CoinbaseMaturity)
-				if !confirmed(target, output.Height, tip.Height) {
-					continue
-				}
+			if output.FromCoinBase && !wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
+				continue
 			}
 
 			// Exclude locked outputs from the result set.

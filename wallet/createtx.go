@@ -12,6 +12,7 @@ import (
 	"sort"
 
 	"github.com/gcash/bchd/bchec"
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/txscript"
@@ -123,6 +124,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32,
 	// transaction is checked by, is read before the database transaction
 	// is opened, as reading it can wait on the chain backend.
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	flags := scriptFlags(w.chainParams, &tip)
 
 	dbtx, err := w.db.BeginReadWriteTx()
@@ -133,7 +135,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32,
 
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-	eligible, err := w.findEligibleOutputs(dbtx, account, minconf, &tip)
+	eligible, err := w.findEligibleOutputs(dbtx, account, minconf, ticks)
 	if err != nil {
 		return nil, err
 	}
@@ -244,9 +246,10 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 	// the database transaction is opened, as reading it can wait on the
 	// chain backend.
 	tip := w.ChainTip()
+	ticks := w.TickSchedule(&tip)
 	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		eligible, err := w.findEligibleOutputs(dbtx, account, minconf,
-			&tip)
+			ticks)
 		if err != nil {
 			return err
 		}
@@ -277,7 +280,7 @@ func (w *Wallet) createUnsigned(outputs []*wire.TxOut, nfts []*wire.OutPoint,
 		var tokenChange []*wire.TxOut
 		if sendsTokens(outputs, nfts) {
 			tokenEligible, err := w.findEligibleTokenOutputs(dbtx,
-				account, minconf, &tip)
+				account, minconf, ticks)
 			if err != nil {
 				return err
 			}
@@ -572,21 +575,21 @@ func withInputs(credits []wtxmgr.Credit,
 }
 
 // findEligibleOutputs returns the account's unspent outputs without tokens that
-// the wallet can spend with minconf confirmations at bs.
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, bs *waddrmgr.BlockStamp) ([]wtxmgr.Credit, error) {
-	return w.eligibleOutputs(dbtx, account, minconf, bs, false)
+// the wallet can spend with minconf confirmations in the block ticks was made for.
+func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, ticks blockchain.TickSchedule) ([]wtxmgr.Credit, error) {
+	return w.eligibleOutputs(dbtx, account, minconf, ticks, false)
 }
 
 // findEligibleTokenOutputs is findEligibleOutputs for the outputs that carry
 // tokens.
-func (w *Wallet) findEligibleTokenOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, bs *waddrmgr.BlockStamp) ([]wtxmgr.Credit, error) {
-	return w.eligibleOutputs(dbtx, account, minconf, bs, true)
+func (w *Wallet) findEligibleTokenOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, ticks blockchain.TickSchedule) ([]wtxmgr.Credit, error) {
+	return w.eligibleOutputs(dbtx, account, minconf, ticks, true)
 }
 
 // eligibleOutputs returns the account's unspent outputs that carry tokens if
 // tokens is true, else those without, that the wallet can spend with minconf
-// confirmations at bs.
-func (w *Wallet) eligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, bs *waddrmgr.BlockStamp, tokens bool) ([]wtxmgr.Credit, error) {
+// confirmations in the block ticks was made for.
+func (w *Wallet) eligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32, ticks blockchain.TickSchedule, tokens bool) ([]wtxmgr.Credit, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
 
@@ -607,14 +610,11 @@ func (w *Wallet) eligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf i
 		// Only include this output if it meets the required number of
 		// confirmations.  Coinbase transactions must have have reached
 		// maturity before their outputs may be spent.
-		if !confirmed(minconf, output.Height, bs.Height) {
+		if !confirmed(minconf, output.Height, ticks.NextHeight()-1) {
 			continue
 		}
-		if output.FromCoinBase {
-			target := int32(w.chainParams.CoinbaseMaturity)
-			if !confirmed(target, output.Height, bs.Height) {
-				continue
-			}
+		if output.FromCoinBase && !wtxmgr.CoinbaseMature(ticks, output.Height, w.chainParams) {
+			continue
 		}
 
 		// Locked unspent outputs are skipped.
