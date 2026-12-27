@@ -1266,3 +1266,77 @@ func TestFilterRollbackNotification(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// reorgChainClient is a chain backend whose best block the test sets.
+type reorgChainClient struct {
+	mockChainClient
+	best wtxmgr.Block
+}
+
+func (c *reorgChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	return &c.best.Hash, c.best.Height, nil
+}
+
+// TestReorgTold checks that the notification clients are told of a reorg as soon as
+// the wallet has the last block of the new chain, all at once, also when it has as
+// many blocks as the old one or fewer, as one with more work can.  They were told
+// only once a later block made it longer.
+func TestReorgTold(t *testing.T) {
+	block := func(branch byte, height int32) wtxmgr.BlockMeta {
+		return wtxmgr.BlockMeta{Block: wtxmgr.Block{
+			Hash: chainhash.Hash{branch, byte(height)}, Height: height,
+		}, Time: time.Unix(1700000000, 0)}
+	}
+	for _, attached := range []int32{1, 2, 3} {
+		w := newRegtestWallet(t)
+		client := &reorgChainClient{}
+		w.chainClient = client
+		w.SetChainSynced(true)
+		setSyncedTo(t, w, 10)
+
+		ntfns := w.NtfnServer.TransactionNotifications()
+		told := make(chan *TransactionNotifications, 10)
+		go func() {
+			for n := range ntfns.C {
+				told <- n
+			}
+			close(told)
+		}()
+		update := func(f func(walletdb.ReadWriteTx, wtxmgr.BlockMeta) error, b wtxmgr.BlockMeta) {
+			t.Helper()
+			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+				return f(tx, b)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Two blocks, then the reorg that replaces them.
+		for _, b := range []wtxmgr.BlockMeta{block(1, 11), block(1, 12)} {
+			client.best = b.Block
+			update(w.connectBlock, b)
+		}
+		client.best = block(2, 10+attached).Block
+		update(w.disconnectBlock, block(1, 12))
+		update(w.disconnectBlock, block(1, 11))
+		for height := int32(11); height <= 10+attached; height++ {
+			update(w.connectBlock, block(2, height))
+		}
+		ntfns.Done()
+
+		var all []*TransactionNotifications
+		for n := range told {
+			all = append(all, n)
+		}
+		if len(all) != 3 {
+			t.Errorf("%d new blocks: told %d times, want each block and "+
+				"the reorg", attached, len(all))
+			continue
+		}
+		if n := all[2]; len(n.DetachedBlocks) != 2 || len(n.AttachedBlocks) != int(attached) {
+			t.Errorf("told of %d blocks detached and %d attached, want 2 and %d",
+				len(n.DetachedBlocks), len(n.AttachedBlocks), attached)
+		}
+	}
+}

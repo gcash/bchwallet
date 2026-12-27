@@ -331,6 +331,16 @@ func (w *Wallet) ChainTip() waddrmgr.BlockStamp {
 	}
 }
 
+// isBestBlock returns whether the block is the chain backend's best one.
+func (w *Wallet) isBestBlock(hash *chainhash.Hash) bool {
+	chainClient := w.ChainClient()
+	if chainClient == nil {
+		return false
+	}
+	best, _, err := chainClient.GetBestBlock()
+	return err == nil && *best == *hash
+}
+
 // TickSchedule returns the target intervals of the chain's blocks for the block
 // after tip, which ChainTip gave, as a coinbase output matures by them.  While the
 // chain backend can't tell when 1-minute blocks activated, every block counts as one

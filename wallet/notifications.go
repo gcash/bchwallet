@@ -316,12 +316,14 @@ func (s *NotificationServer) notifyAttachedBlock(dbtx walletdb.ReadTx, block *wt
 		})
 	}
 
-	// For now (until notification coalescing isn't necessary) just use
-	// chain length to determine if this is the new best block.
-	if s.wallet.ChainSynced() {
-		if len(s.currentTxNtfn.DetachedBlocks) >= len(s.currentTxNtfn.AttachedBlocks) {
-			return
-		}
+	// The blocks of a reorg are told of together, once the new chain is longer
+	// or has no more blocks for now, as it can have more work in as many blocks
+	// as the old one or fewer.
+	if s.wallet.ChainSynced() &&
+		len(s.currentTxNtfn.DetachedBlocks) >= len(s.currentTxNtfn.AttachedBlocks) &&
+		!s.wallet.isBestBlock(&block.Hash) {
+
+		return
 	}
 
 	s.sendCurrentTxNtfn(dbtx)

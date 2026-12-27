@@ -34,6 +34,7 @@ This release keeps the wallet from spending an output again that a transaction i
 - `NetworkChanged` tells the wallet that the device moved to another network, as from cellular to Wi-Fi, which can leave the SPV backend's peers' connections gone without either side being told, so that it drops them and connects again at once. With a bchd RPC backend it does nothing.
 - `TokenMetadata` says how many NFT types a token has, `nft_type_count`, also when `include_nft_types` is set and the types are missing for a moment, as when the wallet reads them again after their file was evicted, so that a client can tell that from a token with none.
 - Coinbase outputs mature by the time their blocks should take, 100 blocks of 10 minutes or 1000 of the 1-minute blocks of the 2027 upgrade. After 100 of those, the wallet would show them as spendable, and make transactions that the network rejects.
+- `TransactionNotifications` tells of a reorg as soon as the wallet has the new chain, also when that has as many blocks as the old one or fewer. It waited for a later block to make it longer.
 
 ### SPV
 
