@@ -11,6 +11,7 @@ import (
 	"time"
 
 	chainbcmr "github.com/gcash/bchd/bcmr"
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/txscript"
 	"github.com/gcash/bchd/wire"
@@ -22,7 +23,10 @@ type fakeChain struct {
 	// duringSearch is told of each block a search has read.
 	duringSearch func(height int32)
 
-	blocks   []*wire.MsgBlock
+	blocks []*wire.MsgBlock
+	// activation is the height of the activation block of 1-minute blocks, or 0.
+	activation int32
+
 	searches [][2]int32
 
 	// outputSearches are the ranges searched for output scripts, and
@@ -74,6 +78,15 @@ func (c *fakeChain) replaceFrom(height int32, salt int32) {
 	for h := height; h <= end; h++ {
 		c.addBlock(h + salt)
 	}
+}
+
+// authbaseBlocks is how many 10-minute blocks make up authbaseReach.
+const authbaseBlocks = 1008
+
+// TickSchedule returns a schedule with 1-minute blocks after the block at height
+// activation, if the chain has one.
+func (c *fakeChain) TickSchedule() (blockchain.TickSchedule, error) {
+	return blockchain.NewTickSchedule(int32(len(c.blocks))+1, c.activation, c.activation > 0), nil
 }
 
 func (c *fakeChain) GetBestBlock() (*chainhash.Hash, int32, error) {
@@ -1350,7 +1363,7 @@ func TestSPVAuthbaseSearchReach(t *testing.T) {
 	if state.CurrentPublication() != nil || !state.AuthbaseSearched {
 		t.Fatalf("%+v", state)
 	}
-	if !reflect.DeepEqual(c.outputSearches, [][2]int32{{1149, 1150 - authbaseReach}}) {
+	if !reflect.DeepEqual(c.outputSearches, [][2]int32{{1149, 1150 - authbaseBlocks}}) {
 		t.Fatalf("searched %v", c.outputSearches)
 	}
 	c.outputSearches = nil
@@ -1477,6 +1490,31 @@ func TestSPVAuthbaseSearchFails(t *testing.T) {
 	}
 }
 
+// TestSPVAuthbaseSearch1MinuteBlocks ensures the search goes back a week over the
+// 1-minute blocks of the 2027 upgrade too, also when they start within it.
+func TestSPVAuthbaseSearch1MinuteBlocks(t *testing.T) {
+	for _, test := range []struct{ activation, genesis, to int32 }{
+		{2000, 14000, 14000 - 10080},
+		// 5080 blocks of 1 minute and 500 of 10 minutes.
+		{2000, 7080, 1500},
+		{2000, 2000, 2000 - authbaseBlocks},
+	} {
+		c := newFakeChain(15000)
+		c.activation = test.activation
+		authbase, genesis, category := p2pkhAuthbase(t, 1, true)
+		c.put(test.to, authbase)
+		c.put(test.genesis, genesis)
+		state := &State{Category: category}
+		resolve(t, NewSPVBackend(c, hintsFor(t, 50)), state)
+		if want := [][2]int32{{test.genesis - 1, test.to}}; !reflect.DeepEqual(c.outputSearches, want) {
+			t.Errorf("searched %v, not %v", c.outputSearches, want)
+		}
+		if state.CurrentPublication() == nil {
+			t.Errorf("genesis %d: the authbase a week before wasn't found", test.genesis)
+		}
+	}
+}
+
 // TestSPVAuthbaseSearchShared ensures tokens whose weeks overlap share one search,
 // that one far from them has its own, and that an authbase outside its token's
 // week doesn't count.
@@ -1496,7 +1534,7 @@ func TestSPVAuthbaseSearchShared(t *testing.T) {
 	c.put(1750, genesisD)
 	states := []*State{{Category: a}, {Category: b}, {Category: cat}, {Category: d}}
 	resolve(t, NewSPVBackend(c, hintsFor(t, 50)), states...)
-	if want := [][2]int32{{2899, 2900 - authbaseReach}, {1799, 1600 - authbaseReach}}; !reflect.DeepEqual(c.outputSearches, want) {
+	if want := [][2]int32{{2899, 2900 - authbaseBlocks}, {1799, 1600 - authbaseBlocks}}; !reflect.DeepEqual(c.outputSearches, want) {
 		t.Fatalf("searched %v, not %v", c.outputSearches, want)
 	}
 	for _, state := range states[:3] {
@@ -1516,9 +1554,9 @@ func TestSPVAuthbaseSearchWeeksMeet(t *testing.T) {
 	_, genesisP, p := p2pkhAuthbase(t, 1, true)
 	_, genesisQ, q := p2pkhAuthbase(t, 3, true)
 	c.put(2500, genesisP)
-	c.put(2500-authbaseReach, genesisQ)
+	c.put(2500-authbaseBlocks, genesisQ)
 	resolve(t, NewSPVBackend(c, hintsFor(t, 50)), &State{Category: p}, &State{Category: q})
-	if want := [][2]int32{{2499, 2500 - 2*authbaseReach}}; !reflect.DeepEqual(c.outputSearches, want) {
+	if want := [][2]int32{{2499, 2500 - 2*authbaseBlocks}}; !reflect.DeepEqual(c.outputSearches, want) {
 		t.Fatalf("searched %v, not %v", c.outputSearches, want)
 	}
 }
@@ -1532,7 +1570,7 @@ func TestSPVAuthbaseSearchSharedFails(t *testing.T) {
 	c.put(2700, genesisE)
 	c.put(900, authbaseF)
 	c.put(1800, genesisF)
-	c.failAt = 2700 - authbaseReach - 1 // The search fails just past E's week.
+	c.failAt = 2700 - authbaseBlocks - 1 // The search fails just past E's week.
 	backend := NewSPVBackend(c, hintsFor(t, 50))
 	states := []*State{{Category: e}, {Category: f}}
 	resolve(t, backend, states...)

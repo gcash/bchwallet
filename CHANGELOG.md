@@ -51,6 +51,7 @@ This release keeps the wallet from spending an output again that a transaction i
 - After a reorg rolls back filter headers, a rescan that catches up with the chain is no longer handed blocks whose filter headers aren't synced yet (latest neutrino).
 - When the SPV client rolls its filter headers back below the blocks the wallet has synced, the wallet scans the blocks above the rollback again for used addresses at once, as at a start, and restarts its rescan from where that scan ends. The rescan rewound itself, but it watches only the unused addresses the wallet keeps past the last one used, where the scan for used addresses looks further, so after a restore whose scan ran on wrong filters, a payment to an address further on stayed unseen.
 - The wallet follows the chain through the 1-minute blocks of the 2027 upgrade, CHIP-2025-03, which chipnet has since November 15, 2026 and the other networks get on May 15, 2027. With an SPV backend, it stopped at the block that activates them and disconnected every peer (latest neutrino).
+- The search for a token's authbase goes back a week before its genesis over 1-minute blocks too, rather than 1008 blocks, which are 17 hours of them.
 
 ### RPC & gRPC
 

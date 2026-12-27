@@ -8,6 +8,7 @@ import (
 	"time"
 
 	chainbcmr "github.com/gcash/bchd/bcmr"
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/wire"
 )
@@ -37,6 +38,9 @@ type spvSource interface {
 		quit <-chan struct{}) (int32, error)
 	SearchOutputs(scripts [][]byte, from, to int32, found func(OutputFound) bool,
 		quit <-chan struct{}) (int32, error)
+
+	// TickSchedule returns the target intervals of the best chain's blocks.
+	TickSchedule() (blockchain.TickSchedule, error)
 }
 
 // OutputFound is a transaction a search for output scripts found.
@@ -46,9 +50,10 @@ type OutputFound struct {
 	BlockHash chainhash.Hash
 }
 
-// authbaseReach is how far before its genesis a token's authbase is looked for,
-// a week, which finds it 93% of the time, the genesis block itself 60%.
-const authbaseReach = 1008
+// authbaseReach is how far before its genesis a token's authbase is looked for, in
+// ticks, the seconds its blocks should take: a week, 1008 blocks of 10 minutes or
+// 10080 of 1 minute.  It finds it 93% of the time, the genesis block itself 60%.
+const authbaseReach = 7 * 24 * 60 * 60
 
 // SpendFound is a spend a search found.
 type SpendFound struct {
@@ -677,11 +682,18 @@ func (b *SPVBackend) searchAuthbases(ctx context.Context, states []*State, save 
 	}
 	// The searches go down, so the weeks are taken from the top.
 	slices.SortFunc(pending, func(a, b *State) int { return cmp.Compare(b.GenesisHeight, a.GenesisHeight) })
+	if len(pending) == 0 {
+		return nil
+	}
+	ticks, err := b.source.TickSchedule()
+	if err != nil {
+		return err
+	}
 	for len(pending) > 0 {
 		group := []*State{pending[0]}
-		from, to := authbaseWeek(pending[0])
+		from, to := authbaseWeek(pending[0], ticks)
 		for _, state := range pending[1:] {
-			stateFrom, stateTo := authbaseWeek(state)
+			stateFrom, stateTo := authbaseWeek(state, ticks)
 			if stateFrom < to-1 {
 				break
 			}
@@ -689,7 +701,7 @@ func (b *SPVBackend) searchAuthbases(ctx context.Context, states []*State, save 
 			to = min(to, stateTo)
 		}
 		pending = pending[len(group):]
-		if err := b.searchAuthbaseWeeks(ctx, group, from, to, save); err != nil {
+		if err := b.searchAuthbaseWeeks(ctx, group, from, to, ticks, save); err != nil {
 			return err
 		}
 	}
@@ -698,14 +710,15 @@ func (b *SPVBackend) searchAuthbases(ctx context.Context, states []*State, save 
 
 // authbaseWeek returns the blocks a token's authbase is looked for in, from the
 // one before its genesis down.
-func authbaseWeek(state *State) (int32, int32) {
-	return state.GenesisHeight - 1, max(state.GenesisHeight-authbaseReach, 1)
+func authbaseWeek(state *State, ticks blockchain.TickSchedule) (int32, int32) {
+	to := ticks.TicksToHeight(ticks.HeightToTicks(state.GenesisHeight) - authbaseReach)
+	return state.GenesisHeight - 1, max(to, 1)
 }
 
 // searchAuthbaseWeeks looks for the authbases of tokens whose weeks overlap, from
 // the top of the highest down to the bottom of the lowest.
 func (b *SPVBackend) searchAuthbaseWeeks(ctx context.Context, group []*State, from, to int32,
-	save func(*State)) error {
+	ticks blockchain.TickSchedule, save func(*State)) error {
 
 	byCategory := make(map[chainhash.Hash]*State, len(group))
 	var scripts [][]byte
@@ -719,7 +732,7 @@ func (b *SPVBackend) searchAuthbaseWeeks(ctx context.Context, group []*State, fr
 		if !ok || state.AuthbaseSearched {
 			return true
 		}
-		if weekFrom, weekTo := authbaseWeek(state); found.Height > weekFrom || found.Height < weekTo {
+		if weekFrom, weekTo := authbaseWeek(state, ticks); found.Height > weekFrom || found.Height < weekTo {
 			return true
 		}
 		if link := newLink(found.Tx, found.Height, found.BlockHash); link.Publication != nil {
@@ -738,7 +751,7 @@ func (b *SPVBackend) searchAuthbaseWeeks(ctx context.Context, group []*State, fr
 	for _, state := range group {
 		// A failed search that reached the bottom of a token's week still
 		// looked at all of it.
-		if _, weekTo := authbaseWeek(state); !state.AuthbaseSearched && err != nil && reached > weekTo {
+		if _, weekTo := authbaseWeek(state, ticks); !state.AuthbaseSearched && err != nil && reached > weekTo {
 			tried := b.searchTried[state.Category]
 			b.searchTried[state.Category] = retry{last: time.Now(), tries: tried.tries + 1}
 			continue

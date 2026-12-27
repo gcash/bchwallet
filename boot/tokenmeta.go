@@ -11,6 +11,7 @@ import (
 	"time"
 
 	chainbcmr "github.com/gcash/bchd/bcmr"
+	"github.com/gcash/bchd/blockchain"
 	"github.com/gcash/bchd/chaincfg/chainhash"
 	"github.com/gcash/bchd/wire"
 	"github.com/gcash/bchwallet/bcmr"
@@ -23,6 +24,17 @@ import (
 // spvSource adapts the neutrino client for the SPV backend.
 type spvSource struct {
 	*chain.NeutrinoClient
+	activationTime uint64
+	ticks          *chain.TickSchedules
+}
+
+// TickSchedule finds the activation of 1-minute blocks in the headers neutrino keeps.
+func (s spvSource) TickSchedule() (blockchain.TickSchedule, error) {
+	tip, err := s.CS.BestBlock()
+	if err != nil {
+		return blockchain.TickSchedule{}, err
+	}
+	return s.ticks.After(s, tip, s.activationTime)
 }
 
 // GetBlock asks neutrino, for a read that can give up.
@@ -161,7 +173,11 @@ func startTokenMetadata(w *wallet.Wallet, client chain.Interface) (*bcmr.Manager
 	}
 	switch c := client.(type) {
 	case *chain.NeutrinoClient:
-		config.Backend = bcmr.NewSPVBackend(spvSource{c}, hints)
+		config.Backend = bcmr.NewSPVBackend(spvSource{
+			NeutrinoClient: c,
+			activationTime: activeNet.Upgrade2027ActivationTime,
+			ticks:          new(chain.TickSchedules),
+		}, hints)
 		config.FilterRollbacks, config.StopRollbacks = (&neutrino.RescanChainSource{
 			ChainService: c.CS,
 		}).SubscribeFilterHeaderRollbacks()
