@@ -6,11 +6,11 @@ require (
 	github.com/btcsuite/golangcrypto v0.0.0-20150304025918-53f62d9b43e8
 	github.com/btcsuite/websocket v0.0.0-20150119174127-31079b680792
 	github.com/davecgh/go-spew v1.1.1
-	github.com/gcash/bchd v0.22.5-0.20261109025102-38d11412c3d2
+	github.com/gcash/bchd v0.22.5-0.20261227025955-20b37ddedacb
 	github.com/gcash/bchlog v0.0.0-20261027020323-7b5704c0a60f
-	github.com/gcash/bchutil v0.0.0-20261028060706-e320ade87427
+	github.com/gcash/bchutil v0.0.0-20261210230352-e43f02b7a5ee
 	github.com/gcash/bchwallet/walletdb v1.0.0
-	github.com/gcash/neutrino v0.0.0-20261109031510-ebe693fb45bd
+	github.com/gcash/neutrino v0.0.0-20261227195113-ec4829f82c88
 	github.com/golang/protobuf v1.5.4
 	github.com/jarcoal/httpmock v1.0.8
 	github.com/jessevdk/go-flags v1.6.1
