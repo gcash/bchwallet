@@ -84,6 +84,14 @@ type State struct {
 	ScannedTo   int32
 	ScannedHash chainhash.Hash
 
+	// HeadScript is the locking script of output 0 of HeadScriptTx, which
+	// is the head once the script is known, as a search for the head's spend
+	// on script filters needs it.  It's kept so that the head's block isn't
+	// downloaded again after a restart.  Another transaction there, or none
+	// as in a state from before it was kept, means the head's isn't known.
+	HeadScript   []byte
+	HeadScriptTx chainhash.Hash
+
 	// Status is how far the wallet got.
 	Status Status
 

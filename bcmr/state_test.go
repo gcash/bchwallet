@@ -46,6 +46,8 @@ func TestStoreRoundTrip(t *testing.T) {
 		Burned:       true,
 		ScannedTo:    11,
 		ScannedHash:  chainhash.Hash{6},
+		HeadScript:   []byte{8, 9},
+		HeadScriptTx: chainhash.Hash{2},
 		Status:       StatusVerified,
 		RegistryHash: [32]byte{7},
 		Metadata:     &Metadata{Name: "T", Symbol: "T", Decimals: 2},
