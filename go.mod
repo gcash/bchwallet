@@ -68,3 +68,5 @@ tool (
 	github.com/gcash/bchd
 	golang.org/x/mobile/cmd/gobind
 )
+
+replace github.com/gcash/neutrino => github.com/CyberAshven/neutrino v0.0.0-20270101074808-c00e44982393
